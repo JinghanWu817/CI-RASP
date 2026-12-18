@@ -37,6 +37,7 @@ def study():
 def release_id():
     digest = hashlib.sha256()
     paths = [ROOT / "pyproject.toml", ROOT / "lab", ROOT / "scripts/slurm.sh"]
+    paths += [ROOT / "docs" / name for name in ("PROTOCOL.md", "TRAINING.md", "DATA.md")]
     paths += list((ROOT / "tests").rglob("*.py"))
     paths += list((ROOT / "configs").rglob("*.json"))
     paths += [

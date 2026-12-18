@@ -32,15 +32,15 @@ The model reads the full tree before each question. Is `v42` a subclass of `v03`
   - v11</pre></td></tr>
 </table>
 
-## First lab run
+## Frozen RQ2 run
 
-Follow the [one-job handoff](CODEX_HANDOFF.md) on the lab's four RTX 6000 Ada GPUs. The program checks the environment and each GPU, builds the development data, runs W, proceeds to V if W qualifies and packages the results for review. Use a persistent absolute path outside Git for `WORK`.
+Follow the [lab handoff](CODEX_HANDOFF.md) at tag `rq2-v1.0.0` on a Linux node with four RTX 6000 Ada GPUs. Use a dedicated absolute path outside Git for `WORK`. Start once within the allocation.
 
 ```bash
-./lab round1 --workdir "$WORK" --approve-development
+./lab rq2 --workdir "$WORK" --approve-rq2
 ```
 
-The study is open for development only. The formal protocol remains under review. Both V outcomes stop before confirmation, independent scoring and LLM inference.
+The [frozen protocol](docs/PROTOCOL.md) fixes W selection, V acceptance, both formal matrices and independent scoring. A failed W or V decision stops the run for review. The formal test data are created only after all training receipts and checkpoints pass verification. RQ3 remains a separate proposal.
 
 ## Quick start
 
@@ -79,15 +79,14 @@ flowchart LR
     R[CPU and GPU checks] --> W[W · binding]
     W -->|setting qualifies| V[V · stability]
     W -->|neither qualifies| X[Diagnostic ZIP and stop]
-    V --> Z[Review ZIP and stop]
-    Z -.-> D{Human review and separate release}
-    D --> A[A · mixed]
-    D --> B[B · separate]
-    A --> S[Independent scoring]
-    B --> S
-    S --> L[RQ3 · local LLMs]
+    V -->|checks fail| X
+    V -->|checks pass| A[A · 160 mixed]
+    A --> B[B · 160 separate]
+    B --> C[Verify all training artifacts]
+    C --> S[Independent scoring · 640 trees]
+    S --> Z[Results ZIP and stop]
 ```
 
-[Study settings](configs/study.json) define the integer seeds. W uses 100–103 and V uses 200–201. A, B and optional O share block seeds 0–19. Data generation, testing, bootstrap and RQ3 have separate seeds.
+[Study settings](configs/study.json) define integer seeds. W uses 100–103 and V uses 200–201. A and B share block seeds 0–19. Data generation, independent testing, bootstrap and RQ3 have separate seeds.
 
-See the [lab handoff](CODEX_HANDOFF.md) for scheduling, recovery and the two files to return. The [later phases](docs/LATER_PHASES.md) require separate decisions.
+See the [lab handoff](CODEX_HANDOFF.md) for scheduling, recovery and result files. [Further studies](docs/LATER_PHASES.md) require separate decisions.

@@ -1,5 +1,5 @@
 # CI-RASP
 
-Follow [CODEX_HANDOFF.md](CODEX_HANDOFF.md) for the first lab round. On the assigned four-GPU node, `./lab round1 --workdir "$WORK" --approve-development` runs preflight, W, eligible V and local packaging. Stop for Jinghan’s review. Use `./lab check` for offline code checks.
+Use [CODEX_HANDOFF.md](CODEX_HANDOFF.md) for the frozen RQ2 lab run. On the allocated host, `./lab rq2 --workdir "$WORK" --approve-rq2` runs preflight and W/V. Successful checks release A/B and independent scoring. A scientific stop goes back to Jinghan for review. End after the return bundle. O and RQ3 remain out of scope.
 
-Keep settings and seeds fixed for the entire run. Place data, checkpoints, approvals, logs and credentials outside the checkout. Resume with the same release and directory. Formal training, test scoring and RQ3 require a later decision.
+Keep the checkout, thresholds, seeds and budgets fixed. Use `./lab check` for offline code checks. Keep data, checkpoints, logs and approvals outside Git. Resume a scheduler interruption with the original command, environment and paths.

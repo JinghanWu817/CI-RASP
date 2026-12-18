@@ -1,63 +1,68 @@
-# CI-RASP · First lab run
+# CI-RASP · Frozen RQ2 lab handoff
 
-**Run the development checks, W and V in one allocation. Stop for Jinghan’s review.** This release keeps formal training, the independent test set and LLM inference closed. The lab host builds the development data from seeds. No previous datasets, weights, model downloads or API keys are needed.
+**Submit one conditional RQ2 run at tag `rq2-v1.0.0`.** The controller checks the host, runs W and V, and starts the 320 formal models only if all development checks pass. It verifies the checkpoints before generating the independent test panel. Stop after the result archive. This release excludes optional ablation O and RQ3.
 
-## Set up once
+## Before submission
 
-1. Use a clean checkout of [JinghanWu817/CI-RASP](https://github.com/JinghanWu817/CI-RASP) at the commit in the handoff message. Record `git rev-parse HEAD` and check `git status --short`. The launcher checks the code, tests and configuration against [the development fingerprint](scripts/round1.sha256).
-2. Use one Linux node with **four assigned RTX 6000 Ada 48 GB GPUs**. Reserve 16 CPU cores, 96 GiB of host RAM and a private persistent POSIX directory outside Git. Allow at least 64 GiB of disk quota for this round. The launcher checks for 48 GiB free at first start. Allow a 24-hour scheduling window if available. W and V together are estimated at about 16 hours on four cards, extrapolated from earlier RTX 2080 Ti timings. Actual Ada throughput still needs measurement.
-3. Use Python 3.11+ with a CUDA build of PyTorch 2.5–2.x supported by the host driver. In an isolated lab environment install missing dependencies with `python -m pip install -e '.[test]'`. This keeps the lab's PyTorch build. The launcher runs from the repository root.
+- Use a clean checkout of [JinghanWu817/CI-RASP](https://github.com/JinghanWu817/CI-RASP) on shared storage. Record `git rev-parse HEAD` and match it to the supplied commit. The launcher verifies the [frozen fingerprint](scripts/rq2.sha256). Keep this checkout unchanged throughout the run.
+- Use a Linux node with **four assigned RTX 6000 Ada 48 GB GPUs**, 16 CPU cores and 96 GiB of host RAM. Choose a new private persistent POSIX directory outside Git with at least 300 GiB available. Reserve 400 GiB if possible and check the file quota. The directory must support advisory locks, atomic renames and hard links.
+- Allow a seven-day window if the site permits. Historical RTX 2080 Ti timings suggest about 16 hours through W/V and about 5–6 days total on four cards, including planning margins. These estimates await measurements on the lab host. A failed development decision releases the allocation early.
+- Use Python 3.11+ in an isolated environment with CUDA-enabled PyTorch 2.5–2.x compatible with the driver. Install missing dependencies using `python -m pip install -e '.[test]'`. This preserves the lab PyTorch build. The host generates the data from seeds. No previous weights, datasets, model downloads or service credentials are needed.
+
+## Launch once
+
+From the repository root, activate the environment and set the absolute work path for this release. Replace the example path.
 
 ```bash
 umask 077
 export PYTHON="$(command -v python)"
-export WORK=/absolute/path/to/private/ci-rasp    # replace with persistent lab storage
+export WORK=/absolute/path/to/private/ci-rasp-rq2-v1
 mkdir -p "$WORK"
+git status --short
+git rev-parse HEAD
 ```
 
-## Choose one launch method
-
-**Slurm.** Submit once from the repository root. Add the lab's account, partition, GPU type and time limit to `sbatch` as required. The [batch script](scripts/slurm.sh) requests one task with four GPUs.
+**Slurm.** Use site-specific account, partition, GPU type and wall time as needed. Submit one job with one task. The controller manages all four workers. If the site limits jobs to shorter windows, resume the same work directory after a scheduler timeout.
 
 ```bash
-sbatch --output="$WORK/round1-%j.log" scripts/slurm.sh round1 \
-  --workdir "$WORK" --approve-development
+sbatch --time=7-00:00:00 --output="$WORK/rq2-%j.log" scripts/slurm.sh rq2 \
+  --workdir "$WORK" --approve-rq2
 ```
 
-**Already on an allocated node.** Keep the process in a persistent session. Only the four allocated cards should be visible.
+**Already on an allocated node.** As an alternative to Slurm submission, run the following in a persistent session with only the assigned cards visible.
 
 ```bash
-./lab round1 --workdir "$WORK" --approve-development >>"$WORK/round1.log" 2>&1
+./lab rq2 --workdir "$WORK" --approve-rq2 >>"$WORK/rq2.log" 2>&1
 ```
 
-The flag records this W/V authorization in `$WORK/.round1-wv.approval.json`. One controller starts a worker per GPU. Choose a fresh work directory for this 128k release if a previous release has already run. After preemption, reuse the same command, commit, environment and directory. The controller checks the run identity, skips verified jobs and resumes unfinished jobs from their last valid checkpoint. A completed run can be repackaged without GPU work.
+`--approve-rq2` records permission for this exact conditional sequence. The controller writes the phase records itself. There is no manual approval file to prepare. The older `round1` command stops after development and cannot promote a run.
 
-## What runs automatically
+## What happens next
 
-| Step | What to check |
+| Stage | Automated checks and outputs |
 |---|---|
-| Offline | `./lab check` runs the examples, `plan` and CPU tests. Every test module must run without skips. `./lab rq3 plan` only reads the local request counts. |
-| Four GPUs | Each card checks synthetic FP32 forward and backward passes, optimizer updates, checkpoint recovery, memory and packed versus independent decoding. Profiles cover six-layer mixed RoPE and NoPE plus four-layer single-format JI with 874 slots. TF32 stays off. |
-| Development data | Generate and validate `train`, its alternate questions, `dev`, `dev4` and `fresh` on the host. |
-| W | 128 binding runs. Compare weight decay 0.1 and 0.3 over four paired seeds and 16 cells. A setting must pass at least 60/64 jobs and 3/4 per cell. If neither qualifies, return the diagnostic bundle and stop. |
-| V | Automatically use the selected setting in 32 new two-stage runs. Keep all assignments, including missed warm-up gates. All 32 runs use 128k joint updates after warm-up. Single-format curves include 32k and 64k checkpoints. Both outcomes stop for review. |
+| Preflight | Validate the release, workspace, CPU suite with zero skips and static plan. Exercise FP32, TF32 off, memory, gradients, optimizer updates, isolated suffixes and checkpoint recovery on every GPU with synthetic fixtures. |
+| W | Build development data on the host. Compare binding weight decay 0.1 and 0.3 across 128 jobs. A setting needs 60/64 passes and at least 3/4 per cell. If neither qualifies, stop before V. |
+| V | Run 32 two-stage development models. Require at least 30 warm-up passes and 30 retention passes, each covering all 16 cells, plus at least 28 stable J curves. Read the three counts in `decision.json`. |
+| A and B | When all gates pass, train 160 mixed and 160 separate models from scratch. Each uses up to 24k binding steps and 128k joint steps. Keep every assignment. |
+| Independent scoring | Verify every assignment and checkpoint. Only then create the 640 unseen trees, score the planned frames, evaluate final renamings and run the frozen statistical analysis. |
 
-See [W selection and V retention](docs/PROTOCOL.md#rq2--learning-and-fixed-weight-transfer) and [training](docs/TRAINING.md) for details. There is no separate approval step between preflight, W and V.
+See [protocol](docs/PROTOCOL.md), [training](docs/TRAINING.md) and [data](docs/DATA.md). The gate is independent of the directions of the observed representation effects.
 
-## What to return
-
-The log prints the final status, the ZIP path and its SHA-256. Locate the files in `$WORK/round1-wv/`. Verify the indicated checksum there with `sha256sum -c <filename>.zip.sha256`, substituting the actual filename. Give the operator the **ZIP and matching `.zip.sha256`** to share with Jinghan through the lab's usual private channel. Keep the rest of the directory on the host for the next round.
-
-| Status | Meaning |
-|---|---|
-| `REVIEW` | V met the binding and retention counts. Review learning curves and direction stability before choosing the next step. |
-| `REVIEW_INELIGIBLE` | V completed and missed at least one count. Include the full bundle. |
-| `STOPPED` | The run stopped early. Include the diagnostic bundle if present and a short, sanitized error description. A failed W selection is a study result, so leave the settings as run. |
-
-The ZIP includes `summary.md`, preflight results, per-job resource use, gate and learning curves, and available W/V reports. A completed run includes a receipt digest. Raw data, individual predictions, logs, approvals and checkpoints stay on the host. The launcher does not transmit results.
+## Progress, recovery and return
 
 ```bash
-./lab status "$WORK/round1-wv"
+./lab status "$WORK"
 ```
 
-This shows saved progress. Check the scheduler for liveness. If provisioning, permissions, quotas or the fingerprint block startup, report the issue. If a scheduler timeout prevents packaging, resume the same job. End the handoff when the bundle is ready.
+This shows the last saved phase, completed models and scored frames. Check scheduler state separately. After startup, report the job ID, log path, work path and initial GPU activity. For a scheduler interruption, resubmit the same command, commit, environment and paths once the previous allocation has ended. A completed run can be repackaged without training. Never replace a seed, edit a gate, change the budget or use the test panel to tune a run.
+
+The final log and `$WORK/progress.json` identify the ZIP and its adjacent checksum file. Inside `"$WORK"` verify the checksum for the printed ZIP using `sha256sum -c filename.zip.sha256` with the actual filename. Give **the ZIP and matching .zip.sha256** to the lab operator for private return to Jinghan. The launcher does not transmit anything.
+
+| Status | Action |
+|---|---|
+| `COMPLETE` | Return the aggregate report, curves and scores. The main results are in `summary/README.md` within the ZIP. |
+| `REVIEW` | W or V missed a scientific criterion. Return the diagnostic bundle and wait for Jinghan. Resubmitting cannot reopen the decision. |
+| `STOPPED` | A technical check or job failed. Preserve the directory, report the failing stage and share the diagnostic bundle if available. Report a sanitized error if setup stopped before packaging. |
+
+Keep logs, approvals, data, predictions and checkpoints in place on the lab host. No further stage is authorized.

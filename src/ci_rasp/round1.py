@@ -1,4 +1,4 @@
-"""Round one on the lab host. The only successor to V is a local review archive."""
+"""Shared preflight plus a development-only command that stops after V."""
 
 from argparse import Namespace
 import json
@@ -22,22 +22,23 @@ from .rq2.preflight import run_checks
 from .storage import identity, read, sha, write
 
 RUN_ID = "round1-wv"
-PIN = ROOT / "scripts" / "round1.sha256"
+PIN = ROOT / "scripts" / "rq2.sha256"
 
 
 def _check_release(release):
     config = study()
     if not (
-        config["status"] == "development-only"
+        config["status"] == "rq2-frozen"
+        and config["formal_stages"] == ["A", "B"]
         and config["allow_data_generation"] is True
         and config["allow_training"] is True
-        and config["allow_test_access"] is False
+        and config["allow_test_access"] is True
         and config["allow_inference"] is False
-        and config["frozen"] is False
+        and config["frozen"] is True
     ):
-        raise PermissionError("Round one requires the development-only study settings")
+        raise PermissionError("Use the frozen RQ2 study settings")
     if release != release_id() or release != PIN.read_text().strip():
-        raise PermissionError("Use the original round-one checkout and release fingerprint")
+        raise PermissionError("Use the original frozen RQ2 checkout and release fingerprint")
 
 
 def launch(args):
@@ -124,6 +125,26 @@ def _publish(folder, status, phase, reason=None):
     return path
 
 
+def preflight(folder, report, mark):
+    mark("offline")
+    report["offline"] = _offline(folder)
+    if report["offline"]["passed"] is not True:
+        raise RuntimeError("Incomplete offline checks")
+    mark("gpu")
+    gpus = controller.devices(4)
+    gpu = run_checks(gpus, folder)
+    if (
+        gpu["passed"] is not True
+        or gpu["tf32"] is not False
+        or [d["device"] for d in gpu["devices"]] != gpus
+    ):
+        raise RuntimeError("Incomplete GPU checks")
+    report["gpu"] = gpu
+    versions = {k: report["offline"][k] for k in ("python", "numpy", "torch")}
+    identity(folder / "environment.json", dict(**versions, cuda=gpu["cuda"]))
+    return gpus
+
+
 def execute(args, approval, folder):
     """Called under the study controller lock, including on resume."""
     release = approval["release"]
@@ -148,22 +169,7 @@ def execute(args, approval, folder):
         _check_release(release)
 
     try:
-        mark("offline")
-        report["offline"] = _offline(folder)
-        if report["offline"]["passed"] is not True:
-            raise RuntimeError("Incomplete offline checks")
-        mark("gpu")
-        gpus = controller.devices(4)
-        gpu = run_checks(gpus, folder)
-        if (
-            gpu["passed"] is not True
-            or gpu["tf32"] is not False
-            or [d["device"] for d in gpu["devices"]] != gpus
-        ):
-            raise RuntimeError("Incomplete GPU checks")
-        report["gpu"] = gpu
-        versions = {k: report["offline"][k] for k in ("python", "numpy", "torch")}
-        identity(folder / "environment.json", dict(**versions, cuda=gpu["cuda"]))
+        gpus = preflight(folder, report, mark)
         controller._development(folder, approval, gpus, mark)
         mark("review")
         receipt = controller.upstream(folder, "development")

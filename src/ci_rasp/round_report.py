@@ -194,20 +194,20 @@ def _summary(status, phase, reason, counts, selection, review, preflight):
             f"| Final window drift within 2 pp | {sum(r['within_two_pp'] for r in runs)}/{len(runs)} |",
             "",
             "Eligibility requires 30 of 32 jobs and all 16 cells for each of the first two checks.",
-            "Drift is descriptive. Review curves.csv and the counterfactual checks in controls.json.",
+            "Check the applicable stability rule alongside curves.csv and the controls in controls.json.",
         ]
     lines += [
         "",
-        "Formal training, independent scoring and LLM evaluation remain pending.",
+        "This development archive covers W and V only. See the controller log for subsequent stages.",
         "Check jobs.csv for worker times and peak allocated memory. Partial runs may have missing values.",
     ]
     return ("\n".join(lines) + "\n").encode()
 
 
-def _archive(folder, status, files):
+def _archive(folder, status, files, *, prefix="round1"):
     """Publish via a new hard link so concurrent or repeated runs cannot replace a ZIP."""
     manifest = "".join(f"{hashlib.sha256(v).hexdigest()}  {k}\n" for k, v in sorted(files.items()))
-    with NamedTemporaryFile(dir=folder, prefix=f".round1-{status}-", delete=False) as tmp:
+    with NamedTemporaryFile(dir=folder, prefix=f".{prefix}-{status}-", delete=False) as tmp:
         staging = Path(tmp.name)
     target = folder / (staging.name[1:] + ".zip")
     try:

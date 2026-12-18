@@ -1,10 +1,16 @@
 {
-  "status": "development-only",
-  "frozen": false,
+  "status": "rq2-frozen",
+  "frozen": true,
   "allow_training": true,
   "allow_data_generation": true,
-  "allow_test_access": false,
+  "allow_test_access": true,
   "allow_inference": false,
+  "formal_stages": ["A", "B"],
+  "promotion": {
+    "w_min_pass": 60, "w_min_per_cell": 3,
+    "v_min_pass": 30, "v_min_retained": 30, "v_min_per_cell": 1,
+    "v_min_stable": 28, "max_abs_drift": 0.02, "window_steps": 16000
+  },
   "data": {"train":8000,"dev":2000,"dev4":320,"fresh":320,"test":640,"llm":250,"paired":50},
   "blocks":{"W":4,"V":2,"A":20,"B":20,"O":20},
   "seeds": {

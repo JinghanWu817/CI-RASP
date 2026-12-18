@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 from pathlib import Path
-from concurrent.futures import ProcessPoolExecutor
-import multiprocessing as mp
 import time
 from .policy import study, require_approval, ROOT
 from .matrix import jobs
@@ -80,11 +78,16 @@ def _queues(work, devices):
     return queues
 
 
+def _worker(rank, fn, queues, devices, extra):
+    fn(queues[rank], devices[rank], *extra)
+
+
 def dispatch(fn, work, devices, *extra):
+    # One failed rank stops its siblings. Each worker writes its own durable results.
+    from torch.multiprocessing import spawn
+
     queues = _queues(work, devices)
-    with ProcessPoolExecutor(max_workers=len(devices), mp_context=mp.get_context("spawn")) as pool:
-        futures = [pool.submit(fn, q, d, *extra) for q, d in zip(queues, devices) if q]
-        return [row for f in futures for row in f.result()]
+    spawn(_worker, args=(fn, queues, devices, extra), nprocs=len(devices), join=True)
 
 
 def _run(queue, device, folder, bankdir):
@@ -94,7 +97,6 @@ def _run(queue, device, folder, bankdir):
     torch.cuda.set_device(device)
     torch.set_num_threads(1)
     data = None
-    done = []
     for j in queue:
         out = folder / "runs" / j["id"]
         with exclusive(out / ".lock"):
@@ -127,12 +129,6 @@ def _run(queue, device, folder, bankdir):
                 )
                 write(out / "done.json", result)
                 print(f"{device} finished {j['id']}", flush=True)
-            done.append((j, result["stats"]))
-    return done
-
-
-def _dev_worker(rank, queues, gpus, folder, bankdir):
-    _run(queues[rank], gpus[rank], folder, bankdir)
 
 
 def _run_phase(folder, bankdir, a, gpus, phase, wd=None):
@@ -148,14 +144,8 @@ def _run_phase(folder, bankdir, a, gpus, phase, wd=None):
             j["warm_sha256"] = sha(path)
         j["signature"] = fingerprint([j, banksum, a["release"]])
     identity(folder / (phase + "-jobs.json"), tasks)
-    if phase in ("W", "V"):
-        # spawn stops the other queues if a worker fails. Each job owns its resume slots.
-        from torch.multiprocessing import spawn
-
-        queues = _queues(tasks, gpus)
-        spawn(_dev_worker, args=(queues, gpus, folder, bankdir), nprocs=len(gpus), join=True)
-        return [(j, read(folder / "runs" / j["id"] / "done.json")["stats"]) for j in tasks]
-    return dispatch(_run, tasks, gpus, folder, bankdir)
+    dispatch(_run, tasks, gpus, folder, bankdir)
+    return [(j, read(folder / "runs" / j["id"] / "done.json")["stats"]) for j in tasks]
 
 
 def _review_v(folder, rows):
@@ -270,10 +260,14 @@ def _development(folder, a, gpus, phase):
         review_eligible=review["review_eligible"],
         wd=wd,
     )
-    print("Development finished. Review V before deciding on confirmation.")
+    print("Development receipts ready.", flush=True)
 
 
-def train(args):
+def train(args, *, decision=None, mark=None):
+    if args.stage != "development" and (
+        not decision or decision.get("approved") is not True or mark is None
+    ):
+        raise PermissionError("Use ./lab rq2 for the frozen gate and confirmation sequence")
     a, folder = start(args, args.stage)
     with exclusive(folder / ".controller"):
         if args.stage == "development":
@@ -293,11 +287,19 @@ def train(args):
             raise ValueError("Development review not accepted or upstream hash mismatch")
         bankdir = dev / "banks"
         verify(bankdir, read(bankdir / "manifest.json")["files"])
-        if receipt["wd"] != a.get("wd"):
-            raise ValueError("Unapproved pretraining choice")
-        stages = ["A", "B"] + (["O"] if a.get("ablation") is True else [])
+        if (
+            receipt["wd"] != a.get("wd")
+            or a["wd"] != decision["wd"]
+            or a["upstream"] != decision["development_sha256"]
+            or a["ablation"] is not False
+            or a["decision_sha256"] != sha(folder.parent / "decision.json")
+            or decision != read(folder.parent / "decision.json")
+        ):
+            raise ValueError("Confirmation does not match the frozen W/V decision")
+        stages = ["A", "B"]
         files = []
         for phase in stages:
+            mark(phase)
             records = _run_phase(folder, bankdir, a, gpus, phase, receipt["wd"])
             files += [folder / (phase + "-jobs.json")]
             files += [folder / "runs" / j["id"] / "done.json" for j, _ in records]
@@ -306,6 +308,9 @@ def train(args):
             folder,
             files + [warm_table(folder), control_table(folder), folder / "shapes.json"],
             stages=stages,
+            wd=a["wd"],
+            parent=fingerprint(receipt),
+            decision_sha256=a["decision_sha256"],
         )
         print("Training complete. No held-out scores have been computed.")
         print("Receipt", sha(folder / "complete.json"), flush=True)

@@ -1,6 +1,6 @@
 # RQ3 · Transfer to local language models
 
-Run `./lab rq3 plan` for a read-only inventory. Round one keeps RQ3 inference and test access closed. Run `python -m unittest discover -s tests -p 'test_rq3*.py'` to test toy cases, including resuming interrupted inference with an in-memory mock. This requires no weights, accelerator, study data or network.
+Run `./lab rq3 plan` for a read-only inventory. The frozen RQ2 run keeps RQ3 data generation and inference closed. Run `python -m unittest discover -s tests -p 'test_rq3*.py'` to test toy cases, including resuming interrupted inference with an in-memory mock. This requires no weights, accelerator, study data or network.
 
 ## Design
 

@@ -68,7 +68,6 @@ def _evaluate(queue, device, src, folder, test_seed):
     torch.backends.cudnn.allow_tf32 = False
     panels = variants(load_banks(folder / "banks")["test"], test_seed)
     cached = None
-    done = []
     for j in queue:
         root = src / "runs" / j["id"]
         info = read(root / "done.json")
@@ -82,14 +81,12 @@ def _evaluate(queue, device, src, folder, test_seed):
         net = Arm(0, j["depth"], j["pe"]).to(device)
         end = j["joint_steps"]
         directory = folder / "scores" / j["id"]
-        paths = []
         grid = frames(end) if j["phase"] == "B" else range(0, end + 1, 16000)
         for step in grid:
             rel = f"snapshots/{step:06d}.pt"
             expected = info["snapshots"][rel]
             target = directory / f"{step:06d}.json"
             marker = target.with_suffix(".digest")
-            paths.append(target)
             if marker.is_file() and target.is_file():
                 if sha(target) != marker.read_text() or read(target)["weights"] != expected:
                     raise ValueError("Stale or corrupted evaluation output")
@@ -111,8 +108,6 @@ def _evaluate(queue, device, src, folder, test_seed):
             write(target, dict(weights=expected, panels=stats))
             atomic(marker, sha(target))
         print(device, j["id"], "scored", flush=True)
-        done.extend(paths)
-    return done
 
 
 def _one(row, labels):
@@ -171,6 +166,9 @@ def summarize(folder, tasks, views):
             if set(data) != ({"main", "rename1", "rename2"} if t == cap else {"main"}):
                 raise ValueError("Incomplete renaming checks")
             for panel, values in data.items():
+                required = set(FORMATS) if j["fmt"] == "mix" else {j["fmt"]}
+                if set(values) != required:
+                    raise ValueError("Scored formats differ from the assigned cell")
                 for f, row in values.items():
                     ok, acc = _one(row, labels)
                     ii = FORMATS.index(f)
@@ -268,15 +266,19 @@ def _check_schedule(stage, grid):
         raise ValueError("Training matrix or update budgets differ from the scoring plan")
 
 
-def run(args):
-    _, folder, src, up = _setup(args, "score", "confirmation")
+def run(args, *, verified_digest=None):
+    if not verified_digest or sha(Path(args.source) / "complete.json") != verified_digest:
+        raise PermissionError("Use ./lab rq2 to verify all formal checkpoints before scoring")
+    a, folder, src, up = _setup(args, "score", "confirmation")
+    if a["upstream"] != verified_digest or a["decision_sha256"] != up["decision_sha256"]:
+        raise ValueError("Score authorization or training receipt changed")
     with exclusive(folder / ".controller"):
         if (folder / "complete.json").exists():
             upstream(folder, "score")
             print("Scoring already complete")
             return
         gpus = devices(args.gpus)
-        if up["stages"] not in (["A", "B"], ["A", "B", "O"]):
+        if up["stages"] != ["A", "B"]:
             raise ValueError("Unexpected phase selection")
         jobs = []
         for stage in up["stages"]:
@@ -285,7 +287,16 @@ def run(args):
             jobs += grid
         test_seed = study()["seeds"]["test_seed"]
         data = prepare(folder / "banks", "score", test_seed, set(read(src / "shapes.json")))
-        paths = dispatch(_evaluate, jobs, gpus, src, folder, test_seed)
+        dispatch(_evaluate, jobs, gpus, src, folder, test_seed)
+        paths = []
+        for j in jobs:
+            cap = j["joint_steps"]
+            steps = frames(cap) if j["phase"] == "B" else range(0, cap + 1, 16000)
+            for t in steps:
+                path = folder / "scores" / j["id"] / f"{t:06d}.json"
+                if sha(path) != path.with_suffix(".digest").read_text():
+                    raise ValueError("Incomplete independent scoring grid")
+                paths.append(path)
         paths += summarize(folder, jobs, data["test"])
         complete(
             folder,

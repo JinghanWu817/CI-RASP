@@ -58,6 +58,8 @@ def plan(args):
             switches={k: v for k, v in cfg.items() if k.startswith("allow_") or k == "frozen"},
             rq1=demo()["directions"],
             rq2=describe(),
+            automatic_stages=cfg["formal_stages"],
+            promotion=cfg["promotion"],
             planned_counts=cfg["data"],
             rq3_settings=len(read(ROOT / "configs/rq3_matrix.json")["models"]),
         )
@@ -66,6 +68,17 @@ def plan(args):
 
 def status(args):
     root = args.source
+    if (root / "rq2.json").is_file():
+        progress = root / "progress.json"
+        data = read(progress) if progress.is_file() else {"phase": "start"}
+        data["finished"] = {
+            name: len(list((root / folder / "runs").glob(name + "*/done.json")))
+            for folder, phases in [("rq2-dev", "WV"), ("rq2-main", "AB")]
+            for name in phases
+        }
+        data["scored_frames"] = sum(1 for _ in (root / "rq2-score/scores").glob("*/*.digest"))
+        display(data)
+        return
     meta = read(root / "identity.json")
     files = list(root.glob("runs/*/job.json"))
     complete = root / "complete.json"
@@ -119,6 +132,7 @@ def main(argv=None):
     from . import evaluation
     from .study import train
     from .round1 import launch
+    from .formal import launch as launch_rq2
     from .rq3.cli import register
 
     parser = argparse.ArgumentParser(prog="ci-rasp", description=__doc__)
@@ -133,13 +147,22 @@ def main(argv=None):
     subs.add_parser(
         "rq1", help="Check eight representations on a hand-authored example"
     ).set_defaults(func=lambda a: display(demo()))
-    first = subs.add_parser("round1", help="Lab GPU preflight, W, V and review bundle")
+    full = subs.add_parser("rq2", help="Run frozen W/V, conditional A/B and independent scoring")
+    full.add_argument("--workdir", required=True, type=Path)
+    full.add_argument(
+        "--approve-rq2",
+        required=True,
+        action="store_true",
+        help="Authorize the frozen RQ2 sequence on the lab allocation",
+    )
+    full.set_defaults(func=launch_rq2)
+    first = subs.add_parser("round1", help="Development-only W/V without promotion")
     first.add_argument("--workdir", required=True, type=Path)
     first.add_argument(
         "--approve-development",
         required=True,
         action="store_true",
-        help="Run the development-only handoff on a four-GPU lab allocation",
+        help="Run only W and V, then stop",
     )
     first.set_defaults(func=launch)
     for name, fn in [
@@ -150,8 +173,8 @@ def main(argv=None):
         p = subs.add_parser(
             name,
             help={
-                "run": "RQ2 training phase",
-                "evaluate": "Independent scoring of completed RQ2 jobs",
+                "run": "Legacy development entry (use rq2 for confirmation)",
+                "evaluate": "Legacy scoring entry (use rq2 for the frozen study)",
                 "llm-bank": "Prepare the isolated RQ3 tree panels",
             }[name],
         )

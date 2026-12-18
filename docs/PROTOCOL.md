@@ -1,6 +1,6 @@
 # Predictions and inference
 
-This document specifies the review design implemented in [study.json](../configs/study.json). Read the [register](../src/ci_rasp/directions.csv) as hypotheses. A dash means the rule abstains. The rows carry no measured scores.
+This document fixes RQ2 for the `rq2-v1.0.0` release. The RQ3 section remains a proposal. Study settings are in [study.json](../configs/study.json). Read the [register](../src/ci_rasp/directions.csv) as hypotheses. A dash means the rule abstains. The rows carry no measured scores.
 
 ## RQ1 · Structural cues
 
@@ -47,7 +47,9 @@ Compare all 28 format pairs with four simple rules. These prefer indentation, na
 
 ## RQ2 · Learning and fixed-weight transfer
 
-The [first lab round](../CODEX_HANDOFF.md) covers W and V. The remaining rows describe plans for a later release. The development fingerprint identifies this implementation and does not freeze the confirmation protocol.
+**Frozen scope.** The [lab run](../CODEX_HANDOFF.md) includes preflight, W, V, conditional A and B, and independent scoring. Only a successful development decision releases formal training. The optional order-loss ablation O and all RQ3 inference are excluded. The [fingerprint](../scripts/rq2.sha256) binds this protocol, [training recipe](TRAINING.md), [data definitions](DATA.md), configuration, code, direction register, tests and launch scripts.
+
+Use W seeds 100–103, V seeds 200–201 and fresh paired block seeds 0–19 for A and B. Development, independent test and bootstrap seeds are 1000, 2000 and 3000 respectively. Only the global binding weight decay and checked training data carry forward. Every formal model starts from its assigned initialization.
 
 [Data construction](DATA.md) and [the training recipe](TRAINING.md) are separate from the decision rules below. The matrix has eight mixed cells from depths 2, 3, 4 and 6 with RoPE or NoPE. Eight single-format cells use four-layer RoPE. W and V cover all sixteen. A and B use matched independent blocks, with isolated streams for initialization, order supervision and question assignment.
 
@@ -57,17 +59,28 @@ The [first lab round](../CODEX_HANDOFF.md) covers W and V. The remaining rows de
 | V | 2 fresh blocks × 16 cells | 32 | Check binding retention, learning curves and direction drift |
 | A | 20 blocks × 8 mixed cells | 160 | R01 and R02 at 128k joint updates |
 | B | 20 blocks × 8 separate cells | 160 | R03 over 68 snapshots through 128k |
-| O | 20 blocks × two encodings at depth 4 | 40 optional | Remove order loss after the paired A warm-up |
 
 **W.** Each active format must simultaneously reach 95% joint endpoint accuracy twice in succession, checked every 1k on 16,000 questions per format. The cap is 24k. A candidate must pass 60 of 64 jobs and at least three of four in each cell. Rank eligible candidates by pass count, worst final binding, fewest total updates and smaller weight decay, in that order. If none qualifies, stop. CI scores do not enter this choice.
 
-**V.** Require at least 30 of 32 passes with at least one in each cell. Apply the same count separately to retention at all three final full checks spaced 8k apart. For fresh-panel performance compare the means in the two adjacent final 16k windows, open on the left. Absolute change up to two percentage points is a descriptive stability flag. Inspect direction reversals and curves in `V-review.json`. Eligibility only opens a human review. Continued improvement limits interpretation to the fixed budget.
+**V.** Run all 32 models with the W selection. In the [gate audit](../src/ci_rasp/gates.py), reconstruct the criteria from the recorded job assignments, checksums and original development measurements. Require every row of the following table.
 
-**A, B and V.** On a completed warm-up that falls short, keep the 24k weights, mark `BELOW_GATE_24K` and run the full joint schedule. Keep all assignments. A failed process must recover with the same identity or leave the comparison incomplete. No replacement seeds, selective extra updates or best-checkpoint substitution. Predeclare O before confirmation. Both O and A retain binding supervision.
+| Check | Per-model condition | Required count |
+|---|---|---|
+| Binding | Two consecutive qualifying full-panel checks during warm-up, using the W threshold | At least 30/32 with at least one pass in each of the 16 cells |
+| Retention | At 112k, 120k and 128k, binding is at least 95% in every active format on all 2,000 matched dev views | At least 30/32 with at least one pass in each of the 16 cells |
+| Stability | Absolute difference between late and early mean fresh-panel J is at most 0.02 | At least 28/32 |
+
+Count binding and retention separately. For stability, use the same 320 fresh trees and first average the all-four-correct indicator across trees and active formats at each frame. Average these frame means within (96k, 112k] and (112k, 128k] using 4k spacing for mixed runs and 2k for single-format runs. Count each model once. Both upward and downward drift matter. This is a fixed-budget stability screen. A flat low score can pass, so report absolute performance and floor effects with every conclusion.
+
+**Decision.** If neither W candidate qualifies, skip V. If any V criterion fails, stop before A. Both outcomes preserve the evidence for human review. The binding and retention flag in `V-review.json` is only an intermediate check. The full decision in `decision.json` also requires stability. Neither prediction hits, the direction or size of a format effect, nor an accuracy target for CI determines promotion. Missing data, incorrect coverage, failed checksums and numerical errors are technical stops.
+
+**A, B and V.** On a completed warm-up that falls short, keep the 24k weights, mark `BELOW_GATE_24K` and run the full joint schedule. Keep all assignments. Resume an interrupted process with the same identity or report an incomplete comparison. No replacement seeds, selective extra updates or best-checkpoint substitution. The development gates are applied once to the block of development results. They never filter individual formal models.
 
 ### Independent scoring
 
-Create the independent bank only after training receipts are complete. The test has 128 trees per height from 4 through 8. Each tree contributes a binary $J$ equal to one if all four questions are correct. Compute the same statistic after two partition-preserving renamings at the final snapshot, reported separately. Matched eight-query controls on development blocks have separate denominators.
+The [pre-scoring audit](../src/ci_rasp/seal.py) verifies the development-to-training receipt chain, 320 formal assignments, the excluded tree shapes, 320 warm-up checkpoints and all 12,320 decoder files with their checksum records (160 × 9 plus 160 × 68). Only then generate the independent bank. Reserve it for the prescribed scoring pass, including deterministic recovery of interrupted evaluations.
+
+The test has 128 trees per height from 4 through 8. Each tree contributes a binary $J$ equal to one if all four questions are correct. Compute the same statistic after two partition-preserving renamings at the final snapshot, reported separately. Matched eight-query controls on development blocks have separate denominators.
 
 - **R01 and R02.** Average final tree indicators over the four depths within each block and position condition. Compare the 23 or 20 directed pairs on block means. Report ties, mean and minimum oriented difference. Numerical ties within $10^{-9}$ count as non-wins.
 - **R03.** Integrate each separate learner's tree indicators by trapezoids over cumulative equal-size batches and divide by total exposure. Compare the 20 directions. The primary area spans 128k joint updates. Report the first 32k and 64k areas, 64k J and final J descriptively. B2 is time to the second consecutive frame reaching 50%, in examples. Non-events at 8,192,000 joint-training examples carry a censoring flag. Also show 35% descriptively.
@@ -78,7 +91,7 @@ Create the independent bank only after training receipts are complete. The test 
 
 `secondary.json` keeps the 21-pair P1, P2 per-question rescue minus newly induced errors over 15 rewrites, P3 high (7–8) versus low (4–5) tree effects, P4 H−A and (H−A)−(NH−N), and P6 JI versus JC and JF. For P5 define $G$ as mean J of N/NH/H/JI/MD minus mean J of A/JC/JF. Compare RoPE minus NoPE at matched depth. Report common failures, disagreement fraction $q$ and signed advantage among disagreements $r$. When $q=0$, $r$ is undefined. A floor on both sides limits mechanism claims.
 
-P9 compares the H/JI/MD versus A/JC/JF gap at depth 2 versus depth 3. M01 compares MD minus each of H/JI/A/JC/JF across positional settings. Depth also changes parameter count. `curves.csv` keeps per-format scores, endpoint-conditioned diagnostics, final renamings and optional ablations. These diagnostics cannot rescue a failed primary test.
+P9 compares the H/JI/MD versus A/JC/JF gap at depth 2 versus depth 3. M01 compares MD minus each of H/JI/A/JC/JF across positional settings. Depth also changes parameter count. `curves.csv` keeps per-format scores, endpoint-conditioned diagnostics, final renamings and final model results. These diagnostics cannot rescue a failed primary test.
 
 ## RQ3 · Accuracy and inference cost
 

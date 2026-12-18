@@ -1,7 +1,7 @@
 # RQ2 training and artifact guide
 
-The reviewed values live in [study.json](../configs/study.json). Start with the
-[lab handoff](../CODEX_HANDOFF.md) for development checks and dispatch. The worker
+The frozen RQ2 values live in [study.json](../configs/study.json). Start with the
+[lab handoff](../CODEX_HANDOFF.md) for conditional dispatch and recovery. The worker
 is a library called by the controller under a per-job lock. It has no CLI or test
 bank lookup. Each GPU processes independent models in sequence.
 
@@ -32,7 +32,6 @@ The exported [Decoder](../src/ci_rasp/rq2/network.py) needs only tokens and leng
 | Name binding | Mean of source and target CE | Up to 24,000 | 500-step warmup to 0.0003, hold through 12,000, cosine to 0.00003 |
 | Mixed joint | CI + binding + order | 128,000 | 500-step warmup to 0.00015, cosine to 0.00003 |
 | Single-format joint | CI + binding + order | 128,000 | Same as mixed joint |
-| Paired order ablation | CI + binding | 128,000 | Same as mixed joint |
 
 * Binding scores are the scaled QK products from READ in block 2, heads 0 and 1,
   restricted to the 40 first mentions of names. The warm-up shortcut evaluates
@@ -46,7 +45,6 @@ The exported [Decoder](../src/ci_rasp/rq2/network.py) needs only tokens and leng
   auxiliary order classifier reads the last block's pre-final-normalization
   residual through its own LayerNorm and predicts whether the source occurs
   before, inside or after the target subtree. This head is absent at inference.
-  The paired ablation reuses the corresponding stage-one weights and omits it.
 * Training uses FP32, TF32 disabled, AdamW with betas (0.9, 0.95), epsilon
   1e-8 and global gradient clipping at 1. Weight decay applies to matrices only.
   W compares 0.1 and 0.3 for binding. Joint training always uses 0.1.
@@ -110,7 +108,7 @@ For accounting, `stage_examples`, `stage_tokens` and `stage_padding` in the
 training log are cumulative within a stage. Tokens count lexical inputs with
 the full KB repeated for each question. Padding uses the same logical examples
 at the batch width. These numbers measure input exposure, not GPU operations.
-An order ablation reports zero stage-one expenditure because its warm-up was
-shared. Development review uses fresh-panel effects in paired 16k windows and
-normalized single-format areas at 32k, 64k and 128k across 68 frames. These diagnostics
-never select weights or alter the scheduled budget.
+V uses the absolute drift of mean fresh J across the final two 16k windows
+for the [stability gate](PROTOCOL.md). Direction contrasts and normalized
+single-format areas at 32k, 64k and 128k are descriptive. These measurements
+never select weights or alter an individual model's scheduled budget.
