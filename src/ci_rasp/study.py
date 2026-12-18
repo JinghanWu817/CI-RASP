@@ -119,7 +119,7 @@ def _run(queue, device, folder, bankdir):
 
 
 def _run_phase(folder, bankdir, a, gpus, phase, wd=None):
-    tasks = list(jobs(phase, a["stream_key"], wd))
+    tasks = list(jobs(phase, wd))
     banksum = sha(bankdir / "manifest.json")
     for j in tasks:
         if phase == "O":
@@ -214,7 +214,7 @@ def train(args):
         gpus = devices(args.gpus)
         if args.stage == "development":
             bankdir = folder / "banks"
-            prepare(bankdir, "development", a["stream_key"])
+            prepare(bankdir, "development", study()["seeds"]["data_seed"])
             rows = _run_phase(folder, bankdir, a, gpus, "W")
             candidates = {0.1: {}, 0.3: {}}
             for j, r in rows:

@@ -10,7 +10,7 @@ from .analysis import primary, secondary, vector
 from .banks import prepare, load_banks
 from .formats import FORMATS
 from .matrix import specs
-from .policy import study, stream
+from .policy import child_seed, study
 from .scoring import frames, learning, score, rules
 from .study import complete, dispatch, devices, start, upstream
 from .storage import atomic, read, write, exclusive, verify, sha, fingerprint
@@ -26,20 +26,25 @@ def _setup(args, stage, prior):
 
 
 def llm_bank(args):
-    a, folder, src, _ = _setup(args, "rq3", "score")
+    _, folder, src, _ = _setup(args, "rq3", "score")
     with exclusive(folder / ".controller"):
-        prepare(folder / "banks", "rq3", a["stream_key"], set(read(src / "banks/shapes.json")))
+        prepare(
+            folder / "banks",
+            "rq3",
+            study()["seeds"]["rq3_seed"],
+            set(read(src / "banks/shapes.json")),
+        )
         complete(folder, [folder / "banks/manifest.json", folder / "banks/shapes.json"])
         print(folder / "banks")
 
 
-def variants(views, key):
+def variants(views, test_seed):
     from .data import rename, validate
 
     out = {"main": views}
     seen = {views[0].names}
     for i in range(100):
-        alt = rename(views, stream(key, "rename/" + str(i)))
+        alt = rename(views, child_seed(test_seed, 1, i))
         if alt[0].names in seen:
             continue
         validate(alt, "test")
@@ -50,7 +55,7 @@ def variants(views, key):
     raise ValueError("Could not draw two distinct relabelings")
 
 
-def _evaluate(queue, device, src, folder, key):
+def _evaluate(queue, device, src, folder, test_seed):
     import torch
     from .rq2.batches import Bank
     from .rq2.inference import evaluate
@@ -61,7 +66,7 @@ def _evaluate(queue, device, src, folder, key):
     torch.set_num_threads(1)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    panels = variants(load_banks(folder / "banks")["test"], key)
+    panels = variants(load_banks(folder / "banks")["test"], test_seed)
     cached = None
     done = []
     for j in queue:
@@ -121,7 +126,7 @@ def _one(row, labels):
     return ok, correct
 
 
-def summarize(folder, tasks, views, key):
+def summarize(folder, tasks, views):
     cfg = study()
     labels = np.asarray([v.y for v in views])
     heights = np.asarray([max(v.levels) for v in views])
@@ -217,7 +222,7 @@ def summarize(folder, tasks, views, key):
     main = primary(
         {"R01": a["nope"].mean(1), "R02": a["rope"].mean(1), "R03": b},
         heights,
-        stream(key, "statistics"),
+        cfg["seeds"]["bootstrap_seed"],
         config["bootstrap_draws"],
         config["alpha"],
     )
@@ -252,7 +257,7 @@ def summarize(folder, tasks, views, key):
 
 
 def run(args):
-    a, folder, src, up = _setup(args, "score", "confirmation")
+    _, folder, src, up = _setup(args, "score", "confirmation")
     with exclusive(folder / ".controller"):
         if (folder / "complete.json").exists():
             upstream(folder, "score")
@@ -267,9 +272,10 @@ def run(args):
             if [j["id"] for j in grid] != [j["id"] for j in specs(stage)]:
                 raise ValueError("Require the complete approved matrix")
             jobs += grid
-        data = prepare(folder / "banks", "score", a["stream_key"], set(read(src / "shapes.json")))
-        paths = dispatch(_evaluate, jobs, gpus, src, folder, a["stream_key"])
-        paths += summarize(folder, jobs, data["test"], a["stream_key"])
+        test_seed = study()["seeds"]["test_seed"]
+        data = prepare(folder / "banks", "score", test_seed, set(read(src / "shapes.json")))
+        paths = dispatch(_evaluate, jobs, gpus, src, folder, test_seed)
+        paths += summarize(folder, jobs, data["test"])
         complete(
             folder,
             paths + [folder / "banks/manifest.json", folder / "banks/shapes.json"],

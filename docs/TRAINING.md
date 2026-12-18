@@ -59,8 +59,9 @@ format with identical underlying question streams. An 8,000-view warm-up epoch
 contains all questions once per slot, with 64 distinct view indices per step.
 Joint epochs draw one view per slot and preserve the complete 2/4/2 question
 block. Odd epochs use the original questions, even epochs use their alternate
-versions on the same named trees. SHA-256-derived PCG64 substreams separate
-epoch permutations and head initialization from decoder initialization.
+versions on the same named trees. The block seed initializes the decoder.
+NumPy SeedSequence gives the order head and each warm-up or joint epoch
+separate seeds. PCG64 reconstructs each permutation directly from its epoch.
 Microbatches weight gradients by their share of 64 before a single clip and step.
 
 For every joint arm the first frame is before the first update. Later frames

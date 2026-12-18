@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from collections import Counter
-from .policy import study, stream
+from .policy import child_seed, study
 from .storage import load_views, save_views, sha, write, read, verify, fingerprint
 from .formats import FORMATS, render, parse, encode
 
@@ -39,7 +39,7 @@ def load_banks(folder):
     return data
 
 
-def prepare(folder: Path, stage, key, prior=None):
+def prepare(folder: Path, stage, seed, prior=None):
     """Create new splits only in the requested role. The CLI verifies approval first."""
     from .data import generate, shape_key, alternate, validate
 
@@ -48,7 +48,7 @@ def prepare(folder: Path, stage, key, prior=None):
     folder.mkdir(parents=True, exist_ok=True)
     manifest = folder / "manifest.json"
     prior = set(prior or ())
-    ident = fingerprint([stage, key, study()["data"], sorted(prior)])
+    ident = fingerprint([stage, seed, study()["data"], sorted(prior)])
     if manifest.exists():
         if read(manifest)["identity"] != ident:
             raise ValueError("Refusing to mix banks")
@@ -56,9 +56,9 @@ def prepare(folder: Path, stage, key, prior=None):
     counts = study()["data"]
     excluded = set(prior)
     banks = {}
-    for split in SPLITS[stage]:
+    for index, split in enumerate(SPLITS[stage]):
         count = 2 * counts["paired"] if split == "llm_pairs" else counts[split]
-        batch = generate(split, count, stream(key, split), excluded)
+        batch = generate(split, count, child_seed(seed, 0, index), excluded)
         validate(batch, split)
         keys = {shape_key(v.levels) for v in batch}
         if len(batch) != count or keys & prior:
@@ -68,7 +68,7 @@ def prepare(folder: Path, stage, key, prior=None):
         audit_surfaces(batch)
         banks[split] = batch
     if stage == "development":
-        banks["alternate"] = alternate(banks["train"], stream(key, "alternate"))
+        banks["alternate"] = alternate(banks["train"], child_seed(seed, 1))
         if len(banks["alternate"]) != len(banks["train"]):
             raise ValueError("Invalid alternate schedule")
         audit_surfaces(banks["alternate"])

@@ -1,5 +1,5 @@
-# CI-RASP workspace
+# CI-RASP
 
-Read [CODEX_HANDOFF.md](CODEX_HANDOFF.md) before operating this checkout. The default handoff is an offline preflight. Use `./lab check` for local fixture tests and `./lab plan` for the design.
+Start with [the lab handoff](CODEX_HANDOFF.md). For the current design review, run `./lab check` and `./lab rq3 plan` offline and report the results.
 
-Keep private banks, approvals, seeds, model weights, evaluation receipts and credentials outside Git. The project is under design review. Do not freeze it, run a study stage, submit scheduler jobs or contact model services unless the project owner explicitly requests the relevant action. Follow the approved study design and preserve incomplete runs for recovery.
+Run each study phase once the team approves it. Keep the configuration and seed assignments fixed within a run. Store approvals, data, checkpoints, results and credentials outside Git. For recovery, use the original command and working directory.

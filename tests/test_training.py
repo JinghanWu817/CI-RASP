@@ -59,6 +59,26 @@ class TrainingChecks(unittest.TestCase):
             if warm:
                 self.assertTrue(all(len(np.unique(ids // 8)) == 64 for ids in plan))
 
+    def test_batch_order_after_restart(self):
+        seed = 100
+        children = [batches.seed_for(seed, role) for role in ("order", "warm", "joint")]
+        self.assertEqual(len({seed, *children}), 4)
+        v = fixture()
+        views = [
+            SimpleNamespace(**{**vars(v), "names": tuple(f"v{i+j:02d}" for i in range(40))})
+            for j in range(8)
+        ]
+        mixed = batches.Bank(views, FORMATS, "cpu", views)
+        for warm in (True, False):
+            # Cross the epoch boundary. The second bank starts directly at step 11.
+            for t in range(1, 12):
+                expected = next(mixed.batches(t, seed, warm, 64))
+            single = batches.Bank(views, ("MD",), "cpu", views)
+            actual = next(single.batches(11, seed, warm, 64))
+            self.assertEqual(mixed.digest, single.digest)
+            for key in ("q", "st", "y"):
+                self.assertTrue(torch.equal(getattr(actual, key), getattr(expected, key)))
+
     def test_logical_batches_and_alternation(self):
         v = fixture()
         alt = SimpleNamespace(

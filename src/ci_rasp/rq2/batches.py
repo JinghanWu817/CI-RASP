@@ -7,12 +7,14 @@ import numpy as np
 import torch
 
 from ..formats import FORMATS, encode
+from ..policy import child_seed
 from .network import CONTEXT, LITERALS, NAMES
 
 
-def seed_for(seed, tag):
-    """One deterministic stream per logical role, paired across all formats."""
-    return int.from_bytes(sha256(f"{seed}/{tag}".encode()).digest()[:8], "little")
+def seed_for(seed, tag, epoch=0):
+    """The decoder uses the block seed directly. All formats share these children."""
+    role = {"order": 0, "warm": 1, "joint": 2}[tag]
+    return child_seed(seed, role, epoch)
 
 
 def epoch_plan(seed, epoch, size, warm):
@@ -23,7 +25,7 @@ def epoch_plan(seed, epoch, size, warm):
     Stage 2 returns [step,slot] view indices, each with all eight questions.
     """
     tag = "warm" if warm else "joint"
-    rng = np.random.Generator(np.random.PCG64(seed_for(seed, f"{tag}/{epoch}")))
+    rng = np.random.Generator(np.random.PCG64(seed_for(seed, tag, epoch)))
     if not warm:
         return np.column_stack([rng.permutation(size) for _ in range(8)])
     if size < 64 or size % 8:

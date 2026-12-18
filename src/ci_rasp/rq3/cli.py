@@ -5,7 +5,7 @@ from itertools import chain
 from pathlib import Path
 import json
 
-from ..policy import ROOT, require_approval, stream
+from ..policy import ROOT, child_seed, require_approval, study
 from ..storage import read, write, sha, fingerprint
 from .prompts import tree_items, read_items, write_items
 from .client import collect, read_receipts
@@ -71,8 +71,9 @@ def execute(args):
     identity = {k: approval[k] for k in ("release", "run_id")}
     if args.output.resolve().is_relative_to(ROOT):
         raise ValueError("Keep RQ3 outputs outside the repository")
-    seed = stream(approval["stream_key"], "rq3/ordering")
+    rq3_seed = study()["seeds"]["rq3_seed"]
     if args.operation in ("prepare", "public"):
+        seed = child_seed(rq3_seed, 1)  # Child 0 is reserved for the tree banks.
         if args.operation == "prepare":
             from ..banks import load_banks
             from ..data import validate
@@ -134,8 +135,6 @@ def execute(args):
     if not all(meta["setting"].get(k) == v for k, v in identity.items()):
         raise ValueError("Receipts and approval disagree")
     measure = distances(args.tokenizer, meta["setting"]) if args.tokenizer else None
-    summary = summarize(
-        items, receipts, measure=measure, seed=stream(approval["stream_key"], "rq3/bootstrap")
-    )
+    summary = summarize(items, receipts, measure=measure, seed=child_seed(rq3_seed, 2))
     write(args.output, dict(meta=meta, panels=summary))
     print(args.output)

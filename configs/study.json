@@ -7,6 +7,15 @@
   "allow_inference": false,
   "data": {"train":8000,"dev":2000,"dev4":320,"fresh":320,"test":640,"llm":250,"paired":50},
   "blocks":{"W":4,"V":2,"A":20,"B":20,"O":20},
+  "seeds": {
+    "W": [100, 101, 102, 103],
+    "V": [200, 201],
+    "formal": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+    "data_seed": 1000,
+    "test_seed": 2000,
+    "bootstrap_seed": 3000,
+    "rq3_seed": 4000
+  },
   "grid":{"depths":[2,3,4,6],"position":["rope","nope"],"warm_wd":[0.1,0.3]},
   "warm_steps":24000,
   "mixed_steps":128000,

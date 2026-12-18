@@ -1,14 +1,12 @@
-"""Fail closed before allocating devices, minting data, or evaluating a model.
-
-Study configuration travels with the source. External approval records are
-deliberate operator safeguards, not cryptographic authorization or security ACLs.
-"""
+"""Study configuration, reproducible seeds and phase approvals."""
 
 from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
 import re
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "configs" / "study.json"
@@ -21,7 +19,19 @@ FLAGS = {
 
 
 def study():
-    return json.loads(CONFIG.read_text(encoding="utf-8"))
+    config = json.loads(CONFIG.read_text(encoding="utf-8"))
+    seeds = config["seeds"]
+    for phase, count in config["blocks"].items():
+        group = seeds[phase if phase in ("W", "V") else "formal"]
+        if not isinstance(group, list) or len(group) != count:
+            raise ValueError(f"Expected one seed per block in {phase}")
+    roots = seeds["W"] + seeds["V"] + seeds["formal"]
+    roots += [seeds[k] for k in ("data_seed", "test_seed", "bootstrap_seed", "rq3_seed")]
+    if any(type(s) is not int or not 0 <= s < 2**32 for s in roots):
+        raise ValueError("Use nonnegative 32-bit integer seeds")
+    if len(set(roots)) != len(roots):
+        raise ValueError("Use distinct seeds across blocks and independent tasks")
+    return config
 
 
 def release_id():
@@ -61,10 +71,6 @@ def require_approval(approval_path, stage):
         r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,71}", rec["run_id"]
     ):
         raise ValueError("Missing or invalid run identifier")
-    if not isinstance(rec.get("stream_key"), str) or not re.fullmatch(
-        r"[0-9a-f]{32,64}", rec["stream_key"]
-    ):
-        raise ValueError("Provide an independent hexadecimal stream key")
     if stage != "development" and not re.fullmatch("[a-f0-9]{64}", str(rec.get("upstream", ""))):
         raise ValueError("Supply the approved upstream receipt digest")
     if stage == "confirmation" and (
@@ -74,7 +80,7 @@ def require_approval(approval_path, stage):
     return rec
 
 
-def stream(key, label):
-    return int.from_bytes(hashlib.sha256(f"{key}/{label}".encode()).digest()[:8], "big") & (
-        (1 << 63) - 1
-    )
+def child_seed(seed, *path):
+    """Select a fixed SeedSequence child without advancing any RNG state."""
+    seq = np.random.SeedSequence(seed, spawn_key=path)
+    return int(seq.generate_state(1, dtype=np.uint64)[0])

@@ -22,6 +22,34 @@ def test_example_and_symbolic_design():
     assert len(scoring.frames()) == 36
 
 
+def test_block_seeds_are_paired_across_conditions():
+    seeds = policy.study()["seeds"]
+    assert seeds["W"] == list(range(100, 104))
+    assert seeds["V"] == [200, 201]
+    assert seeds["formal"] == list(range(20))
+    for phase in ("W", "V", "A", "B", "O"):
+        expected = seeds[phase if phase in ("W", "V") else "formal"]
+        tasks = list(matrix.jobs(phase, wd=None if phase == "W" else 0.1))
+        for block, seed in enumerate(expected):
+            assert {j["seed"] for j in tasks if j["block"] == block} == {seed}
+
+
+def test_seed_validation(tmp_path, monkeypatch):
+    cfg = policy.study()
+    path = tmp_path / "study.json"
+    monkeypatch.setattr(policy, "CONFIG", path)
+    for change in (
+        {"test_seed": cfg["seeds"]["data_seed"]},
+        {"V": [200]},
+        {"W": [0, 1, 2, 3]},
+        {"bootstrap_seed": True},
+        {"rq3_seed": "4000"},
+    ):
+        write(path, dict(cfg, seeds={**cfg["seeds"], **change}))
+        with pytest.raises(ValueError):
+            policy.study()
+
+
 def test_directions_undecided_and_sign():
     y = dict(zip(scoring.FORMATS, [1.0, 0.9, 0.8, 0.7, 0.1, 0.5, 0.4, 0.3]))
     r = scoring.rules()
@@ -82,12 +110,21 @@ def test_switches_and_approval(tmp_path, monkeypatch):
         stage="development",
         release=policy.release_id(),
         run_id="fixture",
-        stream_key="b" * 32,
     )
     write(x, a)
     assert policy.require_approval(x, "development") == a
     with pytest.raises(PermissionError):
         policy.require_approval(x, "confirmation")
+    locked.update(frozen=True, allow_test_access=True, allow_inference=True)
+    for phase in ("confirmation", "score", "rq3"):
+        record = dict(a, stage=phase, upstream="c" * 64)
+        if phase == "confirmation":
+            record.update(wd=0.1, ablation=False)
+        write(x, record)
+        assert policy.require_approval(x, phase) == record
+        write(x, dict(record, upstream="invalid"))
+        with pytest.raises(ValueError):
+            policy.require_approval(x, phase)
     write(x, dict(a, run_id="../escape"))
     with pytest.raises(ValueError):
         policy.require_approval(x, "development")
@@ -173,7 +210,7 @@ def test_score_integration_tiny_fixture(tmp_path):
         patch.object(evaluation, "read", fake_read),
         patch.object(evaluation, "study", lambda: cfg),
     ):
-        reports = evaluation.summarize(tmp_path, jobs, views, "fixture")
+        reports = evaluation.summarize(tmp_path, jobs, views)
     assert all(p.is_file() for p in reports)
     primary = read(tmp_path / "summary/primary.json")
     assert not primary["A"]["overall"] and primary["R03"]["point"]["ties"] == 20
@@ -209,13 +246,15 @@ def test_bank_roundtrip_tiny_development(tmp_path):
 
     cfg = policy.study()
     cfg["data"].update(train=20, dev=20, dev4=5, fresh=5)
+    seed = cfg["seeds"]["data_seed"]
     with patch.object(banks, "study", lambda: cfg):
-        result = banks.prepare(tmp_path, "development", "fixture")
+        result = banks.prepare(tmp_path, "development", seed)
         assert banks.load_banks(tmp_path) == result
         assert set(result) == {"train", "dev", "dev4", "fresh", "alternate"}
-        assert banks.prepare(tmp_path, "development", "fixture") == result
+        assert banks.prepare(tmp_path, "development", seed) == result
+        assert banks.prepare(tmp_path / "copy", "development", seed) == result
         with pytest.raises(ValueError):
-            banks.prepare(tmp_path, "development", "different")
+            banks.prepare(tmp_path, "development", seed + 1)
         (tmp_path / "train.jsonl").write_text("invalid")
         with pytest.raises(ValueError):
             banks.load_banks(tmp_path)

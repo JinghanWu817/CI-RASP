@@ -1,8 +1,8 @@
-"""Matrix designs are inspectable without allocating actual training seeds."""
+"""Paired training blocks for development and confirmation."""
 
 from itertools import product
 from .formats import FORMATS
-from .policy import study, stream
+from .policy import study
 
 
 def cells(phase):
@@ -44,14 +44,15 @@ def specs(phase, selected=None):
                 )
 
 
-def jobs(phase, key, wd=None):
+def jobs(phase, wd=None):
     from .storage import fingerprint
 
-    if phase != "W" and wd not in study()["grid"]["warm_wd"]:
+    config = study()
+    if phase != "W" and wd not in config["grid"]["warm_wd"]:
         raise ValueError("A globally selected weight decay is required")
+    seeds = config["seeds"][phase if phase in ("W", "V") else "formal"]
     for j in specs(phase, wd):
-        family = phase if phase in ("W", "V") else "formal"
-        j["seed"] = stream(key, f"{family}/{j['block']}")
+        j["seed"] = seeds[j["block"]]
         j["signature"] = fingerprint(j)
         yield j
 
