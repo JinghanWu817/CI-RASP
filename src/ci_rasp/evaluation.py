@@ -213,6 +213,10 @@ def summarize(folder, tasks, views):
                     **learning(curve, cap),
                     threshold35=learning(curve, cap, 0.35),
                     early=learning({t: v for t, v in curve.items() if t <= 32000}, 32000)["auc"],
+                    midpoint_64k=dict(
+                        **learning({t: curve[t] for t in frames(64000)}, 64000),
+                        J=curve[64000],
+                    ),
                     final=curve[cap],
                 )
             )
@@ -256,6 +260,14 @@ def summarize(folder, tasks, views):
     return [out / name for name in ("README.md", "primary.json", "secondary.json", "curves.csv")]
 
 
+def _check_schedule(stage, grid):
+    # An earlier 64k run can have the same job IDs as a 128k run.
+    fields = ("id", "warm_steps", "joint_steps")
+    expected = [tuple(j[k] for k in fields) for j in specs(stage)]
+    if [tuple(j[k] for k in fields) for j in grid] != expected:
+        raise ValueError("Training matrix or update budgets differ from the scoring plan")
+
+
 def run(args):
     _, folder, src, up = _setup(args, "score", "confirmation")
     with exclusive(folder / ".controller"):
@@ -269,8 +281,7 @@ def run(args):
         jobs = []
         for stage in up["stages"]:
             grid = read(src / (stage + "-jobs.json"))
-            if [j["id"] for j in grid] != [j["id"] for j in specs(stage)]:
-                raise ValueError("Require the complete approved matrix")
+            _check_schedule(stage, grid)
             jobs += grid
         test_seed = study()["seeds"]["test_seed"]
         data = prepare(folder / "banks", "score", test_seed, set(read(src / "shapes.json")))

@@ -19,7 +19,7 @@
   "grid":{"depths":[2,3,4,6],"position":["rope","nope"],"warm_wd":[0.1,0.3]},
   "warm_steps":24000,
   "mixed_steps":128000,
-  "single_steps":64000,
+  "single_steps":128000,
   "training":{
     "warm_peak":0.0003,"joint_peak":0.00015,"lr_floor":0.00003,
     "warmup":500,"decay_start":12000,"joint_wd":0.1,

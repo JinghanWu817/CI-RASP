@@ -19,7 +19,26 @@ def test_example_and_symbolic_design():
     assert d["example_queries_checked"] == 240
     assert d["directions"] == dict(RoPE=20, NoPE=23, v2=21)
     assert [v["tasks"] for v in matrix.describe().values()] == [128, 32, 160, 160, 40]
-    assert len(scoring.frames()) == 36
+    assert len(scoring.frames()) == 68
+    assert scoring.frames()[-1] == policy.study()["single_steps"] == 128000
+    assert scoring.frames()[:36] == scoring.frames(64000)
+
+
+def test_128k_queues_and_scoring_schedule():
+    jobs = list(matrix.jobs("V", 0.1))
+    queues = study._queues(jobs, range(4))
+    assert sorted(j["id"] for q in queues for j in q) == sorted(j["id"] for j in jobs)
+    for q in queues:
+        assert sorted(j["depth"] for j in q if j["fmt"] == "mix") == [2, 3, 4, 6]
+        assert sum(j["fmt"] != "mix" for j in q) == 4
+    assert all(j["warm_steps"] == 24000 and j["joint_steps"] == 128000 for j in jobs)
+    totals = {k: v["joint_updates"] for k, v in matrix.describe().items()}
+    assert totals == dict(W=0, V=4096000, A=20480000, B=20480000, O=5120000)
+    grid = list(matrix.jobs("B", 0.1))
+    evaluation._check_schedule("B", grid)
+    grid[0]["joint_steps"] = 64000
+    with pytest.raises(ValueError, match="budgets"):
+        evaluation._check_schedule("B", grid)
 
 
 def test_block_seeds_are_paired_across_conditions():
@@ -83,13 +102,16 @@ def test_gate_and_warm():
 
 def test_right_censor_and_stability():
     curve = {i: 0.0 for i in scoring.frames()}
-    curve[64000] = 1
-    assert scoring.learning(curve)["censored"]
-    curve[62000] = 0.5
+    curve[128000] = 1
+    last_only = scoring.learning(curve)
+    assert last_only["censored"] and last_only["restricted_examples"] == 8192000
+    curve[126000] = 0.5
     hit = scoring.learning(curve)
-    assert not hit["censored"] and hit["restricted_examples"] == 4096000
-    assert hit["auc"] == pytest.approx(2000 / 64000)
-    assert scoring.stability(curve, 64000, 2000)["drift"] > 0
+    assert not hit["censored"] and hit["restricted_examples"] == 8192000
+    assert hit["auc"] == pytest.approx(2000 / 128000)
+    assert scoring.stability(curve, 128000, 2000)["drift"] > 0
+    with pytest.raises(ValueError, match="Incomplete"):
+        scoring.learning({t: 0.0 for t in scoring.frames(64000)})
 
 
 def test_switches_and_approval(tmp_path, monkeypatch):
@@ -204,7 +226,11 @@ def test_score_integration_tiny_fixture(tmp_path):
         task = next(j for j in jobs if j["id"] == path.parent.name)
         keys = ("main",) if step != task["joint_steps"] else ("main", "rename1", "rename2")
         formats = scoring.FORMATS if task["phase"] == "A" else [task["fmt"]]
-        return dict(panels={k: dict.fromkeys(formats, row) for k in keys})
+        # Every B curve improves only after the old 64k endpoint.
+        stats = row
+        if task["phase"] == "B" and step <= 64000:
+            stats = dict(row, J=0.0, acc=0.0, tree_j=[0] * 5, pred=[(1, 0, 1, 0)] * 5)
+        return dict(panels={k: dict.fromkeys(formats, stats) for k in keys})
 
     with (
         patch.object(evaluation, "read", fake_read),
@@ -216,8 +242,12 @@ def test_score_integration_tiny_fixture(tmp_path):
     assert not primary["A"]["overall"] and primary["R03"]["point"]["ties"] == 20
     secondary = read(tmp_path / "summary/secondary.json")
     assert secondary["nope"]["depth"]["2"]["r"] is None
-    assert secondary["B2"][0]["auc"] == 1.0
-    assert secondary["B2"][0]["restricted_examples"] == 250 * 64
+    result = secondary["B2"][0]
+    assert result["early"] == result["midpoint_64k"]["auc"] == result["midpoint_64k"]["J"] == 0
+    assert result["midpoint_64k"]["censored"]
+    assert result["auc"] == pytest.approx(63 / 128)
+    assert result["restricted_examples"] == 68000 * 64
+    assert not result["censored"] and result["final"] == 1.0
 
 
 def test_matched_metrics_and_incomplete_blocks():

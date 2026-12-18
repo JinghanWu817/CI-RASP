@@ -44,7 +44,11 @@ class TrainingChecks(unittest.TestCase):
             )
             self.assertAlmostEqual(worker.rate(c, cap, cap, warm), c.lr_floor)
         self.assertEqual(worker.rate(c, 12000, 24000, True), c.warm_peak)
-        self.assertEqual(sum(worker.is_snapshot(t, 64000, False) for t in range(64001)), 36)
+        from ci_rasp.scoring import frames
+
+        self.assertGreater(worker.rate(c, 64000, 128000, False), c.lr_floor)
+        saved = [t for t in range(128001) if worker.is_snapshot(t, 128000, False)]
+        self.assertEqual(saved, frames())
         self.assertEqual(sum(worker.is_snapshot(t, 128000, True) for t in range(128001)), 9)
 
     def test_paired_streams(self):

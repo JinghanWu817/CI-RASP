@@ -20,7 +20,7 @@ class ReviewTest(TestCase):
 
         def toy(folder, j, t):
             if j["fmt"] != "mix":
-                return {j["fmt"]: 0.4}
+                return {j["fmt"]: 1.0 if j["fmt"] == "N" and t > 64000 else 0.4}
             y = {k: 0.5 for k in review.FORMATS}
             if j["pe"] == "rope" and j["depth"] == 2:
                 y["H"] += 0.3 if t > 112000 else -0.3
@@ -35,4 +35,9 @@ class ReviewTest(TestCase):
         self.assertAlmostEqual(avg["RoPE_P9"]["drift"], 0.2)
         self.assertTrue(avg["RoPE_L2_P4_interaction"]["sign_flip"])
         self.assertAlmostEqual(avg["M01_MD-H"]["late"], -0.075)
-        self.assertAlmostEqual(report["blocks"]["0"]["single"]["32000"]["auc"]["N"], 0.4)
+        single = report["blocks"]["0"]["single"]
+        self.assertAlmostEqual(single["32000"]["auc"]["N"], 0.4)
+        self.assertAlmostEqual(single["64000"]["auc"]["N"], 0.4)
+        self.assertAlmostEqual(single["128000"]["auc"]["N"], 0.4 + 0.6 * 63 / 128)
+        self.assertEqual(single["128000"]["J"]["N"], 1.0)
+        self.assertGreater(single["gap_change_64k_to_128k"]["drift"], 0)

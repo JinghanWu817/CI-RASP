@@ -63,7 +63,12 @@ def _queues(work, devices):
 
     def load(j):
         width = {"JI": 1.8, "MD": 0.6, "JF": 1.4}.get(j["fmt"], 1.0)
-        return width * (24000 + j["joint_steps"] * (j["depth"] - 1))
+        # Mixed batches pad every slot to the longest format. The timing
+        # estimate affects device assignment only, never updates or seeds.
+        joint_cost = j["joint_steps"] * (j["depth"] - 1)
+        if j["phase"] == "V" and j["fmt"] != "mix":
+            joint_cost *= 0.5
+        return width * (24000 + joint_cost)
 
     for job in sorted(work, key=load, reverse=True):
         # Among equal-cost queues, balance each cell across GPUs in paired blocks.

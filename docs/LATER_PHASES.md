@@ -9,7 +9,7 @@ Round one ends with the [development bundle](../CODEX_HANDOFF.md). The following
 | `upstream` | SHA-256 of the preceding phase’s `complete.json`, starting with confirmation |
 | `wd`, `ablation` | Confirmation only. W’s selected weight decay and a Boolean for the optional O comparison |
 
-Integer seeds live in the study settings. Use absolute paths for approvals and persistent storage outside the checkout. Each run writes to `$WORK/<run_id>`. Check disk space and quota before scheduling. Allow several hundred GiB for RQ2 and budget model caches separately.
+Integer seeds live in the study settings. Use absolute paths for approvals and persistent storage outside the checkout. Each run writes to `$WORK/<run_id>`. Check disk space and quota before scheduling. Allow at least 300 GiB for RQ2 and budget model caches separately. Each single-format learner retains 68 decoder snapshots for its 128k curve.
 
 Run one phase at a time. On Slurm, replace `./lab` with `sbatch [site options] scripts/slurm.sh` for `run` or `evaluate` from the repository root. The controller starts one worker per GPU.
 

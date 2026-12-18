@@ -67,9 +67,11 @@ def _profile(device, depth, pe, formats, cfg, scratch):
     bank = Bank(views, formats, device, views)
     net = Arm(_SEED, depth, pe).to(device)
     report = {"depth": depth, "pe": pe, "fmt": "mix" if formats == FORMATS else "JI"}
+    budgets = study()
+    joint_cap = budgets["mixed_steps" if formats == FORMATS else "single_steps"]
     for warm in (True, False):
         head = None if warm else head_init(seed_for(_SEED, "order")).to(device)
-        lr = worker.rate(cfg, 1, 24000 if warm else 64000, warm)
+        lr = worker.rate(cfg, 1, budgets["warm_steps"] if warm else joint_cap, warm)
         opt, params = worker.optimizer(net, head, 0.1 if warm else cfg.joint_wd, lr)
         targets = [net.base.blocks[1].qkv.weight]
         if not warm:

@@ -5,7 +5,7 @@
 ## Set up once
 
 1. Use a clean checkout of [JinghanWu817/CI-RASP](https://github.com/JinghanWu817/CI-RASP) at the commit in the handoff message. Record `git rev-parse HEAD` and check `git status --short`. The launcher checks the code, tests and configuration against [the development fingerprint](scripts/round1.sha256).
-2. Use one Linux node with **four assigned RTX 6000 Ada 48 GB GPUs**. Reserve 16 CPU cores, 96 GiB of host RAM and a private persistent POSIX directory outside Git. Allow at least 64 GiB of disk quota for this round. The launcher checks for 48 GiB free at first start. Verify the lab's quota and wall-time limits separately.
+2. Use one Linux node with **four assigned RTX 6000 Ada 48 GB GPUs**. Reserve 16 CPU cores, 96 GiB of host RAM and a private persistent POSIX directory outside Git. Allow at least 64 GiB of disk quota for this round. The launcher checks for 48 GiB free at first start. Allow a 24-hour scheduling window if available. W and V together are estimated at about 16 hours on four cards, extrapolated from earlier RTX 2080 Ti timings. Actual Ada throughput still needs measurement.
 3. Use Python 3.11+ with a CUDA build of PyTorch 2.5–2.x supported by the host driver. In an isolated lab environment install missing dependencies with `python -m pip install -e '.[test]'`. This keeps the lab's PyTorch build. The launcher runs from the repository root.
 
 ```bash
@@ -30,7 +30,7 @@ sbatch --output="$WORK/round1-%j.log" scripts/slurm.sh round1 \
 ./lab round1 --workdir "$WORK" --approve-development >>"$WORK/round1.log" 2>&1
 ```
 
-The flag records this W/V authorization in `$WORK/.round1-wv.approval.json`. One controller starts a worker per GPU. Use the same command, commit, environment and directory after preemption. The controller checks the run identity, skips verified jobs and resumes unfinished jobs from their last valid checkpoint. A completed run can be repackaged without GPU work.
+The flag records this W/V authorization in `$WORK/.round1-wv.approval.json`. One controller starts a worker per GPU. Choose a fresh work directory for this 128k release if a previous release has already run. After preemption, reuse the same command, commit, environment and directory. The controller checks the run identity, skips verified jobs and resumes unfinished jobs from their last valid checkpoint. A completed run can be repackaged without GPU work.
 
 ## What runs automatically
 
@@ -40,7 +40,7 @@ The flag records this W/V authorization in `$WORK/.round1-wv.approval.json`. One
 | Four GPUs | Each card checks synthetic FP32 forward and backward passes, optimizer updates, checkpoint recovery, memory and packed versus independent decoding. Profiles cover six-layer mixed RoPE and NoPE plus four-layer single-format JI with 874 slots. TF32 stays off. |
 | Development data | Generate and validate `train`, its alternate questions, `dev`, `dev4` and `fresh` on the host. |
 | W | 128 binding runs. Compare weight decay 0.1 and 0.3 over four paired seeds and 16 cells. A setting must pass at least 60/64 jobs and 3/4 per cell. If neither qualifies, return the diagnostic bundle and stop. |
-| V | Automatically use the selected setting in 32 new two-stage runs. Keep all assignments, including missed warm-up gates. Mixed runs use 128k joint updates and single-format runs use 64k. Both outcomes stop for review. |
+| V | Automatically use the selected setting in 32 new two-stage runs. Keep all assignments, including missed warm-up gates. All 32 runs use 128k joint updates after warm-up. Single-format curves include 32k and 64k checkpoints. Both outcomes stop for review. |
 
 See [W selection and V retention](docs/PROTOCOL.md#rq2--learning-and-fixed-weight-transfer) and [training](docs/TRAINING.md) for details. There is no separate approval step between preflight, W and V.
 

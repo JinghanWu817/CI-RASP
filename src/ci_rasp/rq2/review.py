@@ -82,7 +82,7 @@ def _block(folder, jobs, register):
     }
     curves = {f: {t: _fresh(folder, j, t)[f] for t in frames()} for f, j in single.items()}
     b = {}
-    for end in (32000, 64000):
+    for end in (32000, 64000, 128000):
         area = {f: learning({t: v[t] for t in frames(end)}, end)["auc"] for f, v in curves.items()}
         b[str(end)] = dict(
             auc=area,
@@ -90,6 +90,7 @@ def _block(folder, jobs, register):
             R03=score(register, area, "RoPE")[0],
         )
     b["gap_change"] = _drift(b["32000"]["R03"]["gap"], b["64000"]["R03"]["gap"])
+    b["gap_change_64k_to_128k"] = _drift(b["64000"]["R03"]["gap"], b["128000"]["R03"]["gap"])
     return dict(mixed=contrasts, single=b)
 
 

@@ -31,7 +31,7 @@ The exported [Decoder](../src/ci_rasp/rq2/network.py) needs only tokens and leng
 |---|---|---|---|
 | Name binding | Mean of source and target CE | Up to 24,000 | 500-step warmup to 0.0003, hold through 12,000, cosine to 0.00003 |
 | Mixed joint | CI + binding + order | 128,000 | 500-step warmup to 0.00015, cosine to 0.00003 |
-| Single-format joint | CI + binding + order | 64,000 | Same schedule stretched over this budget |
+| Single-format joint | CI + binding + order | 128,000 | Same as mixed joint |
 | Paired order ablation | CI + binding | 128,000 | Same as mixed joint |
 
 * Binding scores are the scaled QK products from READ in block 2, heads 0 and 1,
@@ -63,6 +63,12 @@ versions on the same named trees. The block seed initializes the decoder.
 NumPy SeedSequence gives the order head and each warm-up or joint epoch
 separate seeds. PCG64 reconstructs each permutation directly from its epoch.
 Microbatches weight gradients by their share of 64 before a single clip and step.
+
+Each model sees 8,192,000 question presentations in 128k joint updates.
+A mixed run allocates 1,024,000 to each format. A single-format run uses
+all 8,192,000 for one format. Equal total budgets therefore give different
+exposure per format. The 64k checkpoint sits halfway through the same
+cosine schedule, with no restart or change of optimizer.
 
 For every joint arm the first frame is before the first update. Later frames
 use a 2,000-step interval. Single-format runs include steps 250, 500 and 1,000.
@@ -106,5 +112,5 @@ the full KB repeated for each question. Padding uses the same logical examples
 at the batch width. These numbers measure input exposure, not GPU operations.
 An order ablation reports zero stage-one expenditure because its warm-up was
 shared. Development review uses fresh-panel effects in paired 16k windows and
-the first 32k and full 64k normalized single-format areas. These diagnostics
+normalized single-format areas at 32k, 64k and 128k across 68 frames. These diagnostics
 never select weights or alter the scheduled budget.

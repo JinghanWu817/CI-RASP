@@ -72,13 +72,13 @@ def score(rows, y, rule, lower_better=False):
     return res, margins
 
 
-def frames(limit=64000):
+def frames(limit=128000):
     if limit < 2000 or limit % 2000:
         raise ValueError("Use multiples of 2000")
     return [0, 250, 500, 1000] + list(range(2000, limit + 1, 2000))
 
 
-def learning(curve, limit=64000, threshold=0.5):
+def learning(curve, limit=128000, threshold=0.5):
     """Inputs are proportions. Restricted time includes a separate censoring flag."""
     grid = frames(limit)
     if set(curve) != set(grid) or not all(0 <= v <= 1 for v in curve.values()):
