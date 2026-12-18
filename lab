@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd "$(dirname "$0")" && pwd)"
+if [[ -z "${PYTHON:-}" ]]; then
+  if [[ -n "${VIRTUAL_ENV:-}${CONDA_PREFIX:-}" ]]; then
+    PYTHON=python
+  elif [[ -x "$root/.venv/bin/python" ]]; then
+    PYTHON="$root/.venv/bin/python"
+  elif command -v python3.12 >/dev/null; then
+    PYTHON=python3.12
+  else
+    PYTHON=python3
+  fi
+fi
+export PYTHONPATH="$root/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONDONTWRITEBYTECODE=1
+if ! "$PYTHON" -c 'import sys, importlib.util as u; sys.exit(sys.version_info < (3, 11) or u.find_spec("numpy") is None)'; then
+  echo 'Select Python 3.11+ with NumPy. See README.md, or set PYTHON to the interpreter path.' >&2
+  exit 2
+fi
+if [[ "${1:-}" == check ]]; then
+  cd "$root"
+  export CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+  "$PYTHON" -m ci_rasp doctor
+  "$PYTHON" -m ci_rasp plan
+  exec "$PYTHON" -m pytest -q -p no:cacheprovider tests
+fi
+exec "$PYTHON" -m ci_rasp "$@"

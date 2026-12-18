@@ -1,0 +1,58 @@
+{
+  "10_node_branching_14_bfactor.txt": {
+    "sha256": "a7fdf153c18ff9563800f086d4bae6706e7d4741bc9afce04cd17172f4415624",
+    "url": "https://raw.githubusercontent.com/AniketVashishtha/Causal_Axioms/fbddd14c1774473231c7d558cbb5065227473c16/eval_transitivity/branching_transitivity/10_node_branching_14_bfactor.txt"
+  },
+  "10_node_branching_2_bfactor.txt": {
+    "sha256": "8384ce0d506b5ea8450bff4a3d9985c0e14bc7330a6520e07a71c005dc6d8e09",
+    "url": "https://raw.githubusercontent.com/AniketVashishtha/Causal_Axioms/fbddd14c1774473231c7d558cbb5065227473c16/eval_transitivity/branching_transitivity/10_node_branching_2_bfactor.txt"
+  },
+  "12_node_branching_14_bfactor.txt": {
+    "sha256": "8d2c2cfb841f5b0462b5e91eb91ca90da2a62ecbe6083d2a7fb99495817ac421",
+    "url": "https://raw.githubusercontent.com/AniketVashishtha/Causal_Axioms/fbddd14c1774473231c7d558cbb5065227473c16/eval_transitivity/branching_transitivity/12_node_branching_14_bfactor.txt"
+  },
+  "12_node_branching_2_bfactor.txt": {
+    "sha256": "de868de6e14b7671a46e647a76c20d4254116b940b2482b0ab48970612247580",
+    "url": "https://raw.githubusercontent.com/AniketVashishtha/Causal_Axioms/fbddd14c1774473231c7d558cbb5065227473c16/eval_transitivity/branching_transitivity/12_node_branching_2_bfactor.txt"
+  },
+  "5_node_branching_14_bfactor.txt": {
+    "sha256": "73cf6d168da3e4204b750fab4b725166dafc5f1e1ff343cd867efc8421f53458",
+    "url": "https://raw.githubusercontent.com/AniketVashishtha/Causal_Axioms/fbddd14c1774473231c7d558cbb5065227473c16/eval_transitivity/branching_transitivity/5_node_branching_14_bfactor.txt"
+  },
+  "5_node_branching_2_bfactor.txt": {
+    "sha256": "428674379b788f53ba1b92561357a4041136532a93156dbe2eec71c9ad3a7f2a",
+    "url": "https://raw.githubusercontent.com/AniketVashishtha/Causal_Axioms/fbddd14c1774473231c7d558cbb5065227473c16/eval_transitivity/branching_transitivity/5_node_branching_2_bfactor.txt"
+  },
+  "8_node_branching_14_bfactor.txt": {
+    "sha256": "6cf2f7f84c7455ec2dea9727644e6701c1bd8898bac5ee9d98b87963d6944c1d",
+    "url": "https://raw.githubusercontent.com/AniketVashishtha/Causal_Axioms/fbddd14c1774473231c7d558cbb5065227473c16/eval_transitivity/branching_transitivity/8_node_branching_14_bfactor.txt"
+  },
+  "8_node_branching_2_bfactor.txt": {
+    "sha256": "a0f7ea7bfef553dbbe3e482f819eb27579c20f37c7e4587b26810f8d629e5ff2",
+    "url": "https://raw.githubusercontent.com/AniketVashishtha/Causal_Axioms/fbddd14c1774473231c7d558cbb5065227473c16/eval_transitivity/branching_transitivity/8_node_branching_2_bfactor.txt"
+  },
+  "normal_unbalanced-unweighted-easy.json": {
+    "sha256": "978c2334baa664b45e5642e1ad43a61e4d04f6df3115959d8fecb82b9dcf5f6f",
+    "url": "https://huggingface.co/datasets/zhuohang/HiBench/resolve/f466e686650729bd2d66e6f44c3588a5f32006a1/HiBench/Fundamental/normal/unbalanced-unweighted-easy.json"
+  },
+  "normal_unbalanced-unweighted-hard-1.json": {
+    "sha256": "ddc0c8400e9c699dce17e985b38eb8535dc3847b05c9b15d69fa4b6432affd92",
+    "url": "https://huggingface.co/datasets/zhuohang/HiBench/resolve/f466e686650729bd2d66e6f44c3588a5f32006a1/HiBench/Fundamental/normal/unbalanced-unweighted-hard-1.json"
+  },
+  "normal_unbalanced-unweighted-hard-2.json": {
+    "sha256": "a8a6883ea2fb63702b327573153b0b5429483c21c59cc43086ffedd31f924234",
+    "url": "https://huggingface.co/datasets/zhuohang/HiBench/resolve/f466e686650729bd2d66e6f44c3588a5f32006a1/HiBench/Fundamental/normal/unbalanced-unweighted-hard-2.json"
+  },
+  "normal_unbalanced-unweighted-medium-1.json": {
+    "sha256": "a78e3d0bb709bceb3adb23695a4ccd4fb5f8f3bf95b3eb540b9294330ad80bee",
+    "url": "https://huggingface.co/datasets/zhuohang/HiBench/resolve/f466e686650729bd2d66e6f44c3588a5f32006a1/HiBench/Fundamental/normal/unbalanced-unweighted-medium-1.json"
+  },
+  "normal_unbalanced-unweighted-medium-2.json": {
+    "sha256": "6cf4baad83465d92fb649a989b8b41b00d9b3a654e7aabd5709ddf94592655ed",
+    "url": "https://huggingface.co/datasets/zhuohang/HiBench/resolve/f466e686650729bd2d66e6f44c3588a5f32006a1/HiBench/Fundamental/normal/unbalanced-unweighted-medium-2.json"
+  },
+  "schema.csv": {
+    "sha256": "6a087b62c53966bdc332ba9064794a6959416507d6bb182d86bf78b5dea7b12f",
+    "url": "https://raw.githubusercontent.com/schemaorg/schemaorg/main/data/releases/26.0/schemaorg-current-https-types.csv"
+  }
+}

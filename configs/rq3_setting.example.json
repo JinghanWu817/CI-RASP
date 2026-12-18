@@ -1,0 +1,11 @@
+{
+  "model": "meta-llama/Llama-3.1-8B-Instruct",
+  "mode": "standard",
+  "revision": null,
+  "tokenizer_revision": null,
+  "template_sha256": null,
+  "template_verified": false,
+  "max_tokens": 4096,
+  "temperature": 0.0,
+  "extra_body": {}
+}

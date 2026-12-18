@@ -1,0 +1,83 @@
+{
+  "tree_blocks": 250,
+  "paired_blocks": 50,
+  "models": [
+    {
+      "model": "meta-llama/Llama-3.1-8B-Instruct",
+      "mode": "standard",
+      "cards": 1,
+      "weight_format": "BF16",
+      "public_extension": false
+    },
+    {
+      "model": "microsoft/phi-4",
+      "mode": "standard",
+      "cards": 1,
+      "weight_format": "BF16",
+      "public_extension": false
+    },
+    {
+      "model": "Qwen/Qwen3-8B",
+      "mode": "off",
+      "cards": 1,
+      "weight_format": "BF16",
+      "public_extension": false
+    },
+    {
+      "model": "Qwen/Qwen3-8B",
+      "mode": "on",
+      "cards": 1,
+      "weight_format": "BF16",
+      "public_extension": false
+    },
+    {
+      "model": "openai/gpt-oss-20b",
+      "mode": "medium",
+      "cards": 1,
+      "weight_format": "MXFP4 MoE",
+      "public_extension": true
+    },
+    {
+      "model": "google/gemma-4-26B-A4B-it",
+      "mode": "off",
+      "cards": 2,
+      "weight_format": "BF16",
+      "public_extension": true
+    },
+    {
+      "model": "google/gemma-4-26B-A4B-it",
+      "mode": "on",
+      "cards": 2,
+      "weight_format": "BF16",
+      "public_extension": true
+    },
+    {
+      "model": "Qwen/Qwen3.6-35B-A3B",
+      "mode": "off",
+      "cards": 2,
+      "weight_format": "BF16",
+      "public_extension": true
+    },
+    {
+      "model": "Qwen/Qwen3.6-35B-A3B",
+      "mode": "on",
+      "cards": 2,
+      "weight_format": "BF16",
+      "public_extension": true
+    },
+    {
+      "model": "openai/gpt-oss-120b",
+      "mode": "medium",
+      "cards": 2,
+      "weight_format": "MXFP4 MoE",
+      "public_extension": true
+    },
+    {
+      "model": "meta-llama/Llama-3.3-70B-Instruct",
+      "mode": "standard",
+      "cards": 4,
+      "weight_format": "BF16",
+      "public_extension": false
+    }
+  ]
+}

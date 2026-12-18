@@ -1,0 +1,8 @@
+{
+  "system": "You answer questions about a rooted tree of concepts. Each child is a subclass of its parent. Node names are arbitrary identifiers. Reply with exactly Yes or No.",
+  "user": "Concept tree\n{body}\nQuestion\nStarting at {src} and moving up one or more parent links, can you reach {dst}?\nAnswer Yes or No.",
+  "labels": [
+    "Yes",
+    "No"
+  ]
+}

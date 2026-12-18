@@ -1,0 +1,21 @@
+{
+  "status": "design-review",
+  "frozen": false,
+  "allow_training": false,
+  "allow_data_generation": false,
+  "allow_test_access": false,
+  "allow_inference": false,
+  "data": {"train":8000,"dev":2000,"dev4":320,"fresh":320,"test":640,"llm":250,"paired":50},
+  "blocks":{"W":4,"V":2,"A":20,"B":20,"O":20},
+  "grid":{"depths":[2,3,4,6],"position":["rope","nope"],"warm_wd":[0.1,0.3]},
+  "warm_steps":24000,
+  "mixed_steps":128000,
+  "single_steps":64000,
+  "training":{
+    "warm_peak":0.0003,"joint_peak":0.00015,"lr_floor":0.00003,
+    "warmup":500,"decay_start":12000,"joint_wd":0.1,
+    "gate_every":1000,"gate_rate":0.95,"gate_patience":2,
+    "log_every":250,"resume_every":1000,"microbatch":64
+  },
+  "analysis":{"bootstrap_draws":20000,"alpha":0.025}
+}

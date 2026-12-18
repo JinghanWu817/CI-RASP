@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ci-rasp"
+version = "0.1.0"
+description = "Testing predictions about representations for concept inclusion"
+requires-python = ">=3.11"
+readme = "README.md"
+dependencies = ["numpy>=1.26,<3"]
+
+[project.optional-dependencies]
+llm = ["transformers>=4.50,<6"]
+train = ["torch>=2.5,<3"]
+test = ["pytest>=7.4,<10"]
+
+[project.scripts]
+ci-rasp = "ci_rasp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ci_rasp = ["directions.csv"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.black]
+line-length = 99
