@@ -55,7 +55,7 @@ def complete(folder, files, **details):
     )
 
 
-def dispatch(fn, work, devices, *extra):
+def _queues(work, devices):
     """Spread expensive cells first. Keep one long-lived process per device."""
     queues = [[] for _ in devices]
     costs = [0 for _ in devices]
@@ -72,6 +72,11 @@ def dispatch(fn, work, devices, *extra):
         counts[i][cell] = counts[i].get(cell, 0) + 1
         queues[i].append(job)
         costs[i] += load(job)
+    return queues
+
+
+def dispatch(fn, work, devices, *extra):
+    queues = _queues(work, devices)
     with ProcessPoolExecutor(max_workers=len(devices), mp_context=mp.get_context("spawn")) as pool:
         futures = [pool.submit(fn, q, d, *extra) for q, d in zip(queues, devices) if q]
         return [row for f in futures for row in f.result()]
@@ -102,6 +107,9 @@ def _run(queue, device, folder, bankdir):
                 stats = run_job(j, data, out, device, study()["training"])
                 paths = sorted((out / "snapshots").glob("*.pt")) + [out / "stage1.pt"]
                 paths += [p.with_suffix(".sha256.json") for p in paths]
+                if j["phase"] in ("W", "V"):
+                    paths += sorted((out / "gates").glob("*.json"))
+                    paths += sorted((out / "frames").glob("*.json"))
                 if (
                     j["joint_steps"]
                     and not (out / "snapshots" / f"{j['joint_steps']:06d}.pt").is_file()
@@ -118,6 +126,10 @@ def _run(queue, device, folder, bankdir):
     return done
 
 
+def _dev_worker(rank, queues, gpus, folder, bankdir):
+    _run(queues[rank], gpus[rank], folder, bankdir)
+
+
 def _run_phase(folder, bankdir, a, gpus, phase, wd=None):
     tasks = list(jobs(phase, wd))
     banksum = sha(bankdir / "manifest.json")
@@ -131,6 +143,13 @@ def _run_phase(folder, bankdir, a, gpus, phase, wd=None):
             j["warm_sha256"] = sha(path)
         j["signature"] = fingerprint([j, banksum, a["release"]])
     identity(folder / (phase + "-jobs.json"), tasks)
+    if phase in ("W", "V"):
+        # spawn stops the other queues if a worker fails. Each job owns its resume slots.
+        from torch.multiprocessing import spawn
+
+        queues = _queues(tasks, gpus)
+        spawn(_dev_worker, args=(queues, gpus, folder, bankdir), nprocs=len(gpus), join=True)
+        return [(j, read(folder / "runs" / j["id"] / "done.json")["stats"]) for j in tasks]
     return dispatch(_run, tasks, gpus, folder, bankdir)
 
 
@@ -204,71 +223,84 @@ def warm_table(folder):
     return name
 
 
+class WarmupFailed(RuntimeError):
+    """Neither W candidate meets the prespecified binding criteria."""
+
+
+def _development(folder, a, gpus, phase):
+    phase("banks")
+    bankdir = folder / "banks"
+    prepare(bankdir, "development", study()["seeds"]["data_seed"])
+    phase("W")
+    rows = _run_phase(folder, bankdir, a, gpus, "W")
+    candidates = {0.1: {}, 0.3: {}}
+    for j, r in rows:
+        candidates[j["wd"]][(j["depth"], j["pe"], j["fmt"]), j["block"]] = (
+            r["gate_step"],
+            r["gate_status"],
+            r["gate_min"],
+        )
+    warm_table(folder)
+    wd = choose_warm(candidates)
+    write(folder / "W-selection.json", dict(selected_wd=wd))
+    if wd is None:
+        raise WarmupFailed("No eligible W configuration. Stop before V.")
+    phase("V")
+    review = _review_v(folder, _run_phase(folder, bankdir, a, gpus, "V", wd))
+    write(folder / "V-review.json", review)
+    complete(
+        folder,
+        [
+            warm_table(folder),
+            control_table(folder),
+            folder / "W-selection.json",
+            folder / "V-review.json",
+            bankdir / "manifest.json",
+            folder / "W-jobs.json",
+            folder / "V-jobs.json",
+            *sorted((folder / "runs").glob("*/done.json")),
+            *sorted((folder / "runs").glob("*/gates/*.json")),
+            *sorted((folder / "runs").glob("*/frames/*.json")),
+        ],
+        review_eligible=review["review_eligible"],
+        wd=wd,
+    )
+    print("Development finished. Review V before deciding on confirmation.")
+
+
 def train(args):
     a, folder = start(args, args.stage)
     with exclusive(folder / ".controller"):
+        if args.stage == "development":
+            from .round1 import execute
+
+            return execute(args, a, folder)
         if (folder / "complete.json").is_file():
             upstream(folder, args.stage)
             print("Phase already complete")
             return
         gpus = devices(args.gpus)
-        if args.stage == "development":
-            bankdir = folder / "banks"
-            prepare(bankdir, "development", study()["seeds"]["data_seed"])
-            rows = _run_phase(folder, bankdir, a, gpus, "W")
-            candidates = {0.1: {}, 0.3: {}}
-            for j, r in rows:
-                candidates[j["wd"]][(j["depth"], j["pe"], j["fmt"]), j["block"]] = (
-                    r["gate_step"],
-                    r["gate_status"],
-                    r["gate_min"],
-                )
-            warm_table(folder)
-            wd = choose_warm(candidates)
-            write(folder / "W-selection.json", dict(selected_wd=wd))
-            if wd is None:
-                raise RuntimeError("No eligible W configuration. Stop before V.")
-            review = _review_v(folder, _run_phase(folder, bankdir, a, gpus, "V", wd))
-            write(folder / "V-review.json", review)
-            complete(
-                folder,
-                [
-                    warm_table(folder),
-                    control_table(folder),
-                    folder / "W-selection.json",
-                    folder / "V-review.json",
-                    bankdir / "manifest.json",
-                    folder / "W-jobs.json",
-                    folder / "V-jobs.json",
-                ],
-                review_eligible=review["review_eligible"],
-                wd=wd,
-            )
-            print("Development finished. Review V before deciding on confirmation.")
-        else:
-            if not args.source:
-                raise ValueError(
-                    "Confirmation requires --source <completed-development-directory>"
-                )
-            dev = Path(args.source).resolve()
-            receipt = upstream(dev, "development")
-            if not receipt["review_eligible"] or a.get("upstream") != sha(dev / "complete.json"):
-                raise ValueError("Development review not accepted or upstream hash mismatch")
-            bankdir = dev / "banks"
-            verify(bankdir, read(bankdir / "manifest.json")["files"])
-            if receipt["wd"] != a.get("wd"):
-                raise ValueError("Unapproved pretraining choice")
-            stages = ["A", "B"] + (["O"] if a.get("ablation") is True else [])
-            files = []
-            for phase in stages:
-                records = _run_phase(folder, bankdir, a, gpus, phase, receipt["wd"])
-                files += [folder / (phase + "-jobs.json")]
-                files += [folder / "runs" / j["id"] / "done.json" for j, _ in records]
-            write(folder / "shapes.json", read(bankdir / "shapes.json"))
-            complete(
-                folder,
-                files + [warm_table(folder), control_table(folder), folder / "shapes.json"],
-                stages=stages,
-            )
-            print("Training complete. No held-out scores have been computed.")
+        if not args.source:
+            raise ValueError("Confirmation requires --source <completed-development-directory>")
+        dev = Path(args.source).resolve()
+        receipt = upstream(dev, "development")
+        if not receipt["review_eligible"] or a.get("upstream") != sha(dev / "complete.json"):
+            raise ValueError("Development review not accepted or upstream hash mismatch")
+        bankdir = dev / "banks"
+        verify(bankdir, read(bankdir / "manifest.json")["files"])
+        if receipt["wd"] != a.get("wd"):
+            raise ValueError("Unapproved pretraining choice")
+        stages = ["A", "B"] + (["O"] if a.get("ablation") is True else [])
+        files = []
+        for phase in stages:
+            records = _run_phase(folder, bankdir, a, gpus, phase, receipt["wd"])
+            files += [folder / (phase + "-jobs.json")]
+            files += [folder / "runs" / j["id"] / "done.json" for j, _ in records]
+        write(folder / "shapes.json", read(bankdir / "shapes.json"))
+        complete(
+            folder,
+            files + [warm_table(folder), control_table(folder), folder / "shapes.json"],
+            stages=stages,
+        )
+        print("Training complete. No held-out scores have been computed.")
         print("Receipt", sha(folder / "complete.json"), flush=True)

@@ -1,75 +1,63 @@
-# CI-RASP lab handoff
+# CI-RASP · First lab run
 
-**For this review, run the offline checks and send back a short report.** We’ll schedule the GPU work separately. The planned setup is one Linux node with four RTX 6000 Ada GPUs.
+**Run the development checks, W and V in one allocation. Stop for Jinghan’s review.** This release keeps formal training, the independent test set and LLM inference closed. The lab host builds the development data from seeds. No previous datasets, weights, model downloads or API keys are needed.
 
-## First checkout
+## Set up once
 
-From the repository root, use the lab’s Python 3.11+ environment with NumPy, pytest and PyTorch. See the [installation steps](README.md#quick-start) if needed. To select an interpreter, use `PYTHON=/path/to/python ./lab check`.
+1. Use a clean checkout of [JinghanWu817/CI-RASP](https://github.com/JinghanWu817/CI-RASP) at the commit in the handoff message. Record `git rev-parse HEAD` and check `git status --short`. The launcher checks the code, tests and configuration against [the development fingerprint](scripts/round1.sha256).
+2. Use one Linux node with **four assigned RTX 6000 Ada 48 GB GPUs**. Reserve 16 CPU cores, 96 GiB of host RAM and a private persistent POSIX directory outside Git. Allow at least 64 GiB of disk quota for this round. The launcher checks for 48 GiB free at first start. Verify the lab's quota and wall-time limits separately.
+3. Use Python 3.11+ with a CUDA build of PyTorch 2.5–2.x supported by the host driver. In an isolated lab environment install missing dependencies with `python -m pip install -e '.[test]'`. This keeps the lab's PyTorch build. The launcher runs from the repository root.
 
 ```bash
-git status --short --branch
-git rev-parse HEAD
-./lab check
-./lab rq3 plan
+umask 077
+export PYTHON="$(command -v python)"
+export WORK=/absolute/path/to/private/ci-rasp    # replace with persistent lab storage
+mkdir -p "$WORK"
 ```
 
-Skip the Git commands for a source ZIP. The checks run on CPU without study data, model downloads or network access. Please report the following.
+## Choose one launch method
 
-- Commit if available, release fingerprint, Python, NumPy and PyTorch versions, and test counts including failures and skips. Pytest skips training checks if PyTorch is missing.
-- Expected configuration of `design-review` with all five switches false, including `frozen`.
-- Expected counts of 240 reference checks, 23 NoPE and 20 RoPE directions, and 128/32/160/160/40 jobs for W/V/A/B/O.
-- Available storage, scheduler limits and local model access, if known. Save `./lab doctor --gpu` for an allocated GPU session.
+**Slurm.** Submit once from the repository root. Add the lab's account, partition, GPU type and time limit to `sbatch` as required. The [batch script](scripts/slurm.sh) requests one task with four GPUs.
 
-## Running an approved phase
+```bash
+sbatch --output="$WORK/round1-%j.log" scripts/slurm.sh round1 \
+  --workdir "$WORK" --approve-development
+```
 
-The team supplies the release, budget and an approval JSON per phase. Check the [study settings](configs/study.json) and `./lab plan` against that request. After development, the release must be frozen.
+**Already on an allocated node.** Keep the process in a persistent session. Only the four allocated cards should be visible.
 
-| Approval fields | Values |
+```bash
+./lab round1 --workdir "$WORK" --approve-development >>"$WORK/round1.log" 2>&1
+```
+
+The flag records this W/V authorization in `$WORK/.round1-wv.approval.json`. One controller starts a worker per GPU. Use the same command, commit, environment and directory after preemption. The controller checks the run identity, skips verified jobs and resumes unfinished jobs from their last valid checkpoint. A completed run can be repackaged without GPU work.
+
+## What runs automatically
+
+| Step | What to check |
 |---|---|
-| `approved`, `stage` | `true` and one of `development`, `confirmation`, `score`, `rq3` |
-| `release`, `run_id` | Fingerprint from `./lab plan` and a unique run name |
-| `upstream` | SHA-256 of the preceding phase’s `complete.json`, starting with confirmation |
-| `wd`, `ablation` | Confirmation only. W’s selected weight decay and a Boolean for the optional O comparison |
+| Offline | `./lab check` runs the examples, `plan` and CPU tests. Every test module must run without skips. `./lab rq3 plan` only reads the local request counts. |
+| Four GPUs | Each card checks synthetic FP32 forward and backward passes, optimizer updates, checkpoint recovery, memory and packed versus independent decoding. Profiles cover six-layer mixed RoPE and NoPE plus four-layer single-format JI with 874 slots. TF32 stays off. |
+| Development data | Generate and validate `train`, its alternate questions, `dev`, `dev4` and `fresh` on the host. |
+| W | 128 binding runs. Compare weight decay 0.1 and 0.3 over four paired seeds and 16 cells. A setting must pass at least 60/64 jobs and 3/4 per cell. If neither qualifies, return the diagnostic bundle and stop. |
+| V | Automatically use the selected setting in 32 new two-stage runs. Keep all assignments, including missed warm-up gates. Mixed runs use 128k joint updates and single-format runs use 64k. Both outcomes stop for review. |
 
-Integer seeds live in the study settings. Use absolute paths for approvals and persistent storage outside the checkout. Each run writes to `$WORK/<run_id>`. Check disk space and quota before scheduling. Allow several hundred GiB for RQ2 and budget model caches separately.
+See [W selection and V retention](docs/PROTOCOL.md#rq2--learning-and-fixed-weight-transfer) and [training](docs/TRAINING.md) for details. There is no separate approval step between preflight, W and V.
 
-Run one phase at a time. On Slurm, replace `./lab` with `sbatch [site options] scripts/slurm.sh` for `run` or `evaluate` from the repository root. The controller starts one worker per GPU.
+## What to return
 
-### Development
+The log prints the final status, the ZIP path and its SHA-256. Locate the files in `$WORK/round1-wv/`. Verify the indicated checksum there with `sha256sum -c <filename>.zip.sha256`, substituting the actual filename. Give the operator the **ZIP and matching `.zip.sha256`** to share with Jinghan through the lab's usual private channel. Keep the rest of the directory on the host for the next round.
 
-The controller builds fresh data and runs W. If neither warm-up setting qualifies, return `warm.csv` and `W-selection.json`. Otherwise V runs automatically. Send the development bundle for review before confirmation.
+| Status | Meaning |
+|---|---|
+| `REVIEW` | V met the binding and retention counts. Review learning curves and direction stability before choosing the next step. |
+| `REVIEW_INELIGIBLE` | V completed and missed at least one count. Include the full bundle. |
+| `STOPPED` | The run stopped early. Include the diagnostic bundle if present and a short, sanitized error description. A failed W selection is a study result, so leave the settings as run. |
 
-```bash
-./lab run --stage development --gpus 4 --workdir "$WORK" --approval "$DEV_APPROVAL"
-```
-
-### Confirmation
-
-After V review, point `DEV_RUN` at the development directory. A and B train from scratch using the approved data and warm-up setting. O reuses A’s paired warm-up checkpoint. Keep test data separate and return the training receipt.
-
-```bash
-./lab run --stage confirmation --gpus 4 --workdir "$WORK" --source "$DEV_RUN" --approval "$TRAIN_APPROVAL"
-```
-
-### Independent scoring
-
-Mount the completed training directory read-only. Scoring verifies the training receipt, generates the test panel and evaluates the full matrix.
+The ZIP includes `summary.md`, preflight results, per-job resource use, gate and learning curves, and available W/V reports. A completed run includes a receipt digest. Raw data, individual predictions, logs, approvals and checkpoints stay on the host. The launcher does not transmit results.
 
 ```bash
-./lab evaluate --gpus 4 --workdir "$WORK" --source "$TRAIN_RUN" --approval "$SCORE_APPROVAL"
+./lab status "$WORK/round1-wv"
 ```
 
-### RQ3
-
-Set `SCORING_RUN` to the completed scoring directory. Follow [LLM evaluation](docs/LLM.md) for local serving, templates, token accounting, source access and request limits.
-
-## Resume and return results
-
-```bash
-./lab status "$RUN_DIRECTORY"
-./lab bundle "$RUN_DIRECTORY" --output "$RETURN_DIR/$RUN_ID.zip"
-```
-
-`status` shows saved progress. Check the scheduler for liveness. After preemption, repeat the same command with the original release, environment, paths and approval. Changing seeds changes the release fingerprint. Keep `resume.json`, both checkpoint slots and their checksums. The runner verifies and skips completed jobs. Report any mismatches with the run ID and error.
-
-For each completed RQ2 phase, send the summary bundle and its printed SHA-256 through the lab’s usual channel. Include elapsed time, peak GPU memory, disk use and interruptions. Keep raw data, weights, individual predictions and RQ3 receipts on the lab host.
+This shows saved progress. Check the scheduler for liveness. If provisioning, permissions, quotas or the fingerprint block startup, report the issue. If a scheduler timeout prevents packaging, resume the same job. End the handoff when the bundle is ready.

@@ -47,6 +47,8 @@ Compare all 28 format pairs with four simple rules. These prefer indentation, na
 
 ## RQ2 · Learning and fixed-weight transfer
 
+The [first lab round](../CODEX_HANDOFF.md) covers W and V. The remaining rows describe plans for a later release. The development fingerprint identifies this implementation and does not freeze the confirmation protocol.
+
 [Data construction](DATA.md) and [the training recipe](TRAINING.md) are separate from the decision rules below. The matrix has eight mixed cells from depths 2, 3, 4 and 6 with RoPE or NoPE. Eight single-format cells use four-layer RoPE. W and V cover all sixteen. A and B use matched independent blocks, with isolated streams for initialization, order supervision and question assignment.
 
 | Phase | Replication | Planned jobs | Purpose |

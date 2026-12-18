@@ -32,9 +32,19 @@ The model reads the full tree before each question. Is `v42` a subclass of `v03`
   - v11</pre></td></tr>
 </table>
 
+## First lab run
+
+Follow the [one-job handoff](CODEX_HANDOFF.md) on the lab's four RTX 6000 Ada GPUs. The program checks the environment and each GPU, builds the development data, runs W, proceeds to V if W qualifies and packages the results for review. Use a persistent absolute path outside Git for `WORK`.
+
+```bash
+./lab round1 --workdir "$WORK" --approve-development
+```
+
+The study is open for development only. The formal protocol remains under review. Both V outcomes stop before confirmation, independent scoring and LLM inference.
+
 ## Quick start
 
-The study is under review. Start with the offline CPU checks on macOS or Linux. If your Python 3.11+ environment already includes NumPy, PyTorch and pytest, go straight to `./lab check`.
+For an offline CPU check on macOS or Linux, use the following setup. If your Python 3.11+ environment already includes NumPy, PyTorch and pytest, go straight to `./lab check`.
 
 ```bash
 python3.12 -m venv .venv
@@ -66,9 +76,11 @@ Use `PYTHON=/path/to/python` to select an interpreter. These inspection commands
 
 ```mermaid
 flowchart LR
-    R[Rules and CPU checks] --> W[W · binding]
-    W --> V[V · stability]
-    V --> D{Review}
+    R[CPU and GPU checks] --> W[W · binding]
+    W -->|setting qualifies| V[V · stability]
+    W -->|neither qualifies| X[Diagnostic ZIP and stop]
+    V --> Z[Review ZIP and stop]
+    Z -.-> D{Human review and separate release}
     D --> A[A · mixed]
     D --> B[B · separate]
     A --> S[Independent scoring]
@@ -78,4 +90,4 @@ flowchart LR
 
 [Study settings](configs/study.json) define the integer seeds. W uses 100–103 and V uses 200–201. A, B and optional O share block seeds 0–19. Data generation, testing, bootstrap and RQ3 have separate seeds.
 
-Development stops after V for review. Independent scoring generates the test data after training. See the [lab handoff](CODEX_HANDOFF.md) for phase approvals, checkpoints and reports. The full data quotas, GPU workload and live LLM services still need validation on the lab host.
+See the [lab handoff](CODEX_HANDOFF.md) for scheduling, recovery and the two files to return. The [later phases](docs/LATER_PHASES.md) require separate decisions.

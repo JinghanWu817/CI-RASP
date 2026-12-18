@@ -1,0 +1,180 @@
+"""Disposable GPU checks for the lab's four-card development allocation."""
+
+from concurrent.futures import ProcessPoolExecutor
+import math
+import multiprocessing as mp
+from pathlib import Path
+import platform
+from tempfile import TemporaryDirectory
+from time import monotonic
+
+from ..data import View
+from ..formats import FORMATS
+from ..policy import study
+
+_MIB = 1 << 20
+_SEED = 73129  # Used only by this synthetic check.
+_PROFILES = ((6, "rope", FORMATS), (6, "nope", FORMATS), (4, "rope", ("JI",)))
+
+
+def _fixture():
+    # Six root-to-leaf paths use all 40 nodes. With height <= 8 this maximizes
+    # internal nodes (34), hence the JI sequence length (840 + 34).
+    return View(
+        levels=(1,) + tuple(range(2, 9)) * 5 + (2, 3, 4, 5),
+        names=tuple(f"v{i:02d}" for i in range(40)),
+        s=(7,) * 4 + (14,) * 4,
+        t=(1, 6, 8, 13) * 2,
+        y=(1, 1, 0, 0, 0, 0, 1, 1),
+    )
+
+
+def _validate_host(torch, gpus):
+    if platform.system() != "Linux":
+        raise RuntimeError("Run the GPU check on the lab Linux host")
+    if not torch.version.cuda or not torch.cuda.is_available():
+        raise RuntimeError("The selected PyTorch build cannot access CUDA")
+    visible = {f"cuda:{i}" for i in range(torch.cuda.device_count())}
+    if len(gpus) != 4 or len(set(gpus)) != 4 or not set(gpus) <= visible:
+        raise RuntimeError(
+            f"Expected four assigned GPUs, got {gpus} with {len(visible)} visible. "
+            "Check the allocation and CUDA_VISIBLE_DEVICES"
+        )
+    for device in gpus:
+        props = torch.cuda.get_device_properties(device)
+        if "RTX 6000 ADA" not in props.name.upper() or props.total_memory < 44 * 2**30:
+            raise RuntimeError(
+                f"{device} reports {props.name}, {props.total_memory // _MIB} MiB. "
+                "Expected an RTX 6000 Ada 48 GB"
+            )
+
+
+def _validate_metrics(values):
+    if not all(map(math.isfinite, values.values())) or values["grad_norm"] <= 0:
+        raise FloatingPointError("Nonfinite statistics or zero gradient")
+
+
+def _profile(device, depth, pe, formats, cfg, scratch):
+    import torch
+    from . import worker
+    from .batches import Bank, seed_for
+    from .network import Arm, head_init
+    from .persistence import Resume
+
+    started = monotonic()
+    torch.cuda.reset_peak_memory_stats(device)
+    views = [_fixture()] * 64
+    bank = Bank(views, formats, device, views)
+    net = Arm(_SEED, depth, pe).to(device)
+    report = {"depth": depth, "pe": pe, "fmt": "mix" if formats == FORMATS else "JI"}
+    for warm in (True, False):
+        head = None if warm else head_init(seed_for(_SEED, "order")).to(device)
+        lr = worker.rate(cfg, 1, 24000 if warm else 64000, warm)
+        opt, params = worker.optimizer(net, head, 0.1 if warm else cfg.joint_wd, lr)
+        targets = [net.base.blocks[1].qkv.weight]
+        if not warm:
+            targets.extend([net.base.answer.weight, head[1].weight])
+        initial = [p.detach().clone() for p in targets]
+        torch.cuda.synchronize(device)
+        start = monotonic()
+        batches = bank.batches(1, _SEED, warm, cfg.microbatch)
+        metrics = worker.update(net, head, opt, params, batches, warm, lr)
+        torch.cuda.synchronize(device)
+        values = {name: v.item() for name, v in metrics.items()}
+        values["seconds"] = monotonic() - start
+        _validate_metrics(values)
+        for p, before in zip(targets, initial):
+            if p.dtype != torch.float32 or p.grad is None or not torch.isfinite(p).all():
+                raise FloatingPointError("Expected finite FP32 parameters with gradients")
+            if not p.grad.count_nonzero().item() or torch.equal(p, before):
+                raise FloatingPointError("Missing gradient or optimizer update")
+        report["warm" if warm else "joint"] = values
+
+    # Exercise the real resume writer, checksum reader and optimizer restoration.
+    with TemporaryDirectory(dir=scratch) as tmp:
+        token = f"fixture-{device}-{depth}-{pe}"
+        Resume(Path(tmp), token).commit(
+            2, 1, model=net.base.state_dict(), head=head.state_dict(), optimizer=opt.state_dict()
+        )
+        state = Resume(Path(tmp), token).restore()
+        net.base.load_state_dict(state["model"])
+        head.load_state_dict(state["head"])
+        opt.load_state_dict(state["optimizer"])
+        report["checkpoint_verified"] = True
+
+    # Use the worker's panel batch width and compare every question in the
+    # first tree with the exported, independent causal decoder.
+    with torch.inference_mode():
+        b = next(bank.panel(formats.index("JI"), 32))
+        if b.x.size(1) != 874:
+            raise ValueError("Expected 874 lexical slots for the JI fixture")
+        packed = net(b.x, b.q, b.length, b.pos)[0]
+        x = b.x[:1].repeat(8, 1, 1)
+        x[:, -3:] = b.q[0]
+        independent = net.base(x, b.length[:1].expand(8))
+        if not torch.isfinite(packed).all():
+            raise FloatingPointError("Nonfinite logits")
+        torch.testing.assert_close(packed[0], independent, rtol=1e-4, atol=5e-5)
+        report["max_logit_error"] = (packed[0] - independent).abs().max().item()
+        report["ji_slots"] = b.x.size(1)
+    report["peak_mib"] = torch.cuda.max_memory_allocated(device) / _MIB
+    report["seconds"] = monotonic() - started
+    return report
+
+
+def _check_device(device, scratch):
+    import torch
+    from . import worker
+
+    start = monotonic()
+    torch.cuda.set_device(device)
+    torch.set_num_threads(1)
+    worker._configure(device)
+    if torch.backends.cuda.matmul.allow_tf32 or torch.backends.cudnn.allow_tf32:
+        raise RuntimeError("TF32 must be disabled")
+    cfg = worker.Settings(**study()["training"])
+    free, total = torch.cuda.mem_get_info(device)
+    profiles = []
+    for depth, pe, formats in _PROFILES:
+        try:
+            profiles.append(_profile(device, depth, pe, formats, cfg, scratch))
+        except Exception as exc:
+            mode = "mix" if formats == FORMATS else "JI"
+            raise RuntimeError(f"L{depth} {pe} {mode}: {exc}") from exc
+        finally:
+            torch.cuda.empty_cache()
+    peak = max(p["peak_mib"] for p in profiles)
+    if free / _MIB - peak < 1024:
+        raise RuntimeError("Less than 1 GiB headroom for full study banks after the fixture")
+    return dict(
+        device=device,
+        name=torch.cuda.get_device_name(device),
+        total_mib=total // _MIB,
+        free_mib=free // _MIB,
+        peak_mib=peak,
+        seconds=monotonic() - start,
+        profiles=profiles,
+    )
+
+
+def run_checks(gpus: list[str], scratch: Path) -> dict:
+    """Use one process per assigned device. The caller verifies development approval."""
+    import torch
+
+    _validate_host(torch, gpus)
+    scratch.mkdir(parents=True, exist_ok=True)
+    reports = []
+    with ProcessPoolExecutor(max_workers=4, mp_context=mp.get_context("spawn")) as pool:
+        jobs = {d: pool.submit(_check_device, d, scratch) for d in gpus}
+        for device, future in jobs.items():
+            try:
+                reports.append(future.result())
+            except Exception as exc:
+                raise RuntimeError(f"GPU preflight failed on {device}: {exc}") from exc
+    return dict(
+        passed=True,
+        torch=str(torch.__version__),
+        cuda=torch.version.cuda,
+        tf32=False,
+        devices=reports,
+    )

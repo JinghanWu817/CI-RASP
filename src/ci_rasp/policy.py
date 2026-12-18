@@ -36,7 +36,8 @@ def study():
 
 def release_id():
     digest = hashlib.sha256()
-    paths = [ROOT / "pyproject.toml", ROOT / "lab"]
+    paths = [ROOT / "pyproject.toml", ROOT / "lab", ROOT / "scripts/slurm.sh"]
+    paths += list((ROOT / "tests").rglob("*.py"))
     paths += list((ROOT / "configs").rglob("*.json"))
     paths += [
         p for p in (ROOT / "src" / "ci_rasp").rglob("*") if p.suffix in (".py", ".csv", ".json")

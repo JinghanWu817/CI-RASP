@@ -1,7 +1,7 @@
 # RQ2 training and artifact guide
 
 The reviewed values live in [study.json](../configs/study.json). Start with the
-[project instructions](../README.md) for release approval and dispatch. The worker
+[lab handoff](../CODEX_HANDOFF.md) for development checks and dispatch. The worker
 is a library called by the controller under a per-job lock. It has no CLI or test
 bank lookup. Each GPU processes independent models in sequence.
 

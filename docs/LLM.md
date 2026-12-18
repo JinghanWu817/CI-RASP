@@ -1,6 +1,6 @@
 # RQ3 · Transfer to local language models
 
-Run `./lab rq3 plan` for a read-only inventory. The checked-in settings disable study operations. Run `python -m unittest discover -s tests -p 'test_rq3*.py'` to test toy cases, including resuming interrupted inference with an in-memory mock. This requires no weights, accelerator, study data or network.
+Run `./lab rq3 plan` for a read-only inventory. Round one keeps RQ3 inference and test access closed. Run `python -m unittest discover -s tests -p 'test_rq3*.py'` to test toy cases, including resuming interrupted inference with an in-memory mock. This requires no weights, accelerator, study data or network.
 
 ## Design
 
@@ -13,7 +13,7 @@ The [matrix](../configs/rq3_matrix.json) has 11 model settings. Each gets 250 in
 
 ## After separate approval
 
-Use the external work directory, completed RQ2 scoring run and RQ3 approval record from the handoff. The following commands assume `RUN` is the run ID from that approval. Keep banks, keyed manifests, model settings and receipt databases private.
+Use the external work directory, completed RQ2 scoring run and RQ3 approval record from [the later phases](LATER_PHASES.md). The following commands assume `RUN` is the run ID from that approval. Keep banks, keyed manifests, model settings and receipt databases private.
 
 ```sh
 ./lab llm-bank --source "$SCORING_RUN" --workdir "$WORK" --approval "$APPROVAL"

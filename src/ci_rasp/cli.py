@@ -89,7 +89,7 @@ def status(args):
 
 
 def bundle(args):
-    """Return only small approved aggregate files, never seed lists or prompts."""
+    """Package the aggregate reports for a completed RQ2 phase."""
     from .study import upstream
 
     root = args.source.resolve()
@@ -118,6 +118,7 @@ def bundle(args):
 def main(argv=None):
     from . import evaluation
     from .study import train
+    from .round1 import launch
     from .rq3.cli import register
 
     parser = argparse.ArgumentParser(prog="ci-rasp", description=__doc__)
@@ -132,6 +133,15 @@ def main(argv=None):
     subs.add_parser(
         "rq1", help="Check eight representations on a hand-authored example"
     ).set_defaults(func=lambda a: display(demo()))
+    first = subs.add_parser("round1", help="Lab GPU preflight, W, V and review bundle")
+    first.add_argument("--workdir", required=True, type=Path)
+    first.add_argument(
+        "--approve-development",
+        required=True,
+        action="store_true",
+        help="Run the development-only handoff on a four-GPU lab allocation",
+    )
+    first.set_defaults(func=launch)
     for name, fn in [
         ("run", train),
         ("evaluate", evaluation.run),
