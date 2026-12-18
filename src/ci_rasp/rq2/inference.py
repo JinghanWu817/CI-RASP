@@ -17,10 +17,16 @@ def evaluate(net, bank, *, limit=None, binding_only=False, detailed=False):
     count = bank.size if limit is None else min(bank.size, limit)
     for f, fmt in enumerate(bank.formats):
         hits, decisions, targets, energies, means = [], [], [], [], []
+        binding_ce = []
         for b in bank.panel(f, count):
             out = net(b.x, b.q, b.length, b.pos, binding_only=binding_only)
             if binding_only:
                 scores = out
+                binding_ce.append(
+                    torch.nn.functional.cross_entropy(
+                        scores.transpose(1, 2).reshape(-1, 40), b.st.flatten(), reduction="sum"
+                    )
+                )
             else:
                 logits, h, scores = out[:3]
                 if not torch.isfinite(logits).all():
@@ -39,6 +45,12 @@ def evaluate(net, bank, *, limit=None, binding_only=False, detailed=False):
             bind=hit.all(-1).sum().item() / hit[..., 0].numel(),
             views=count,
         )
+        if binding_only:
+            row.update(
+                hits=int(hit.all(-1).sum().item()),
+                questions=hit[..., 0].numel(),
+                binding_ce=sum(binding_ce).item() / hit.numel(),
+            )
         if not binding_only:
             pred = torch.cat(decisions)
             correct = pred == torch.cat(targets)

@@ -12,9 +12,10 @@ from torch.nn import functional as F
 
 from ..formats import FORMATS
 from .batches import Bank, seed_for
-from .network import Arm, candidate_scores, head_init, losses, order_loss
+from .network import HEAD_WIDTH, WIDTH, Arm, candidate_scores, head_init, losses, order_loss
 from .inference import evaluate
 from .controls import matched_controls
+from .windows import CAP, fixed
 from .persistence import Resume, digest, load, save, write_json
 
 
@@ -116,6 +117,28 @@ def loss_and_stats(net, head, b, warm):
     return loss, stats
 
 
+@torch.no_grad()
+def _binding_step(base, opt, unused_embeddings):
+    """Keep AdamW decay on active rows, even when their batch gradient is zero."""
+    # candidate_scores reads only Q0/Q1 and K0/K1 of the packed Q,K,V matrix.
+    # AdamW skips whole parameters with grad=None, but decays zero-gradient rows.
+    # Biases have no decay. Only the warm optimizer ever needs this guard.
+    w = base.blocks[1].qkv.weight
+    stop = 2 * HEAD_WIDTH
+    q, kv = w[stop:WIDTH], w[WIDTH + stop :]
+    before_q, before_kv = q.clone(), kv.clone()
+    tables = (base.literal.weight, base.name.weight)
+    saved = [
+        (p, rows, p.index_select(0, rows))
+        for p, rows in zip(tables, unused_embeddings, strict=True)
+    ]
+    opt.step()
+    q.copy_(before_q)
+    kv.copy_(before_kv)
+    for p, rows, values in saved:
+        p.index_copy_(0, rows, values)
+
+
 def update(net, head, opt, params, batches, warm, lr):
     for group in opt.param_groups:
         group["lr"] = lr
@@ -123,7 +146,12 @@ def update(net, head, opt, params, batches, warm, lr):
     stats = {}
     count = 0
     tokens = 0
+    unused = None
     for b in batches:
+        if warm:
+            if unused is not None and b.unused_embeddings is not unused:
+                raise ValueError("Warm microbatches must come from one training bank")
+            unused = b.unused_embeddings
         n = b.y.numel()
         count += n
         tokens = tokens + b.length.sum() * (n // len(b.length))
@@ -135,7 +163,10 @@ def update(net, head, opt, params, batches, warm, lr):
         raise ValueError("Incomplete logical batch")
     stats["tokens"] = tokens
     stats["grad_norm"] = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
-    opt.step()
+    if warm:
+        _binding_step(net.base, opt, unused)
+    else:
+        opt.step()
     return stats
 
 
@@ -172,7 +203,49 @@ def _restore_decoder(net, job, stage1, identity, metadata, recovered):
     return gate
 
 
-def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> dict:
+def _finish_gate(job, output, record):
+    """Describe the actual transition. Never select a better point retrospectively."""
+    t = record["step"]
+    rates = {f: r["bind"] for f, r in record["formats"].items()}
+    passed = record["passed"]
+    gate = dict(
+        gate_step=t,
+        gate_rates=rates,
+        gate_min=min(rates.values()),
+        gate_status="PASS" if passed else "BELOW_GATE_24K",
+    )
+    if job.get("mode") == "fixed":
+        history = [
+            json.loads((output / "gates" / f"{i:06d}.json").read_text())
+            for i in range(1000, t + 1, 1000)
+        ]
+        details = {}
+        for f, v in rates.items():
+            point = fixed({r["step"]: r["formats"][f]["hits"] for r in history}, t)
+            details[f] = dict(
+                gate_step=t,
+                gate_min=v,
+                gate_status=point["status"],
+                gate_rates={f: v},
+                first_pass=point["first_pass"],
+                drop=point["drop"],
+                train_gap=record["probe"][f]["bind"] - v,
+                high_exempt=point["high_exempt"],
+                below_95=point["below_95"],
+                drop_exceeded=point["drop_exceeded"],
+            )
+        if job["fmt"] != "mix":
+            return details[job["fmt"]]
+        gate["by_format"] = details
+        gate["gate_status"] = "PARENT_FIXED"
+    if job.get("mode") == "trace":
+        gate["gate_status"] = "TRACE_24K"
+    return gate
+
+
+def run_job(
+    job: dict, sets: dict, output: Path, device: str, config: dict, *, warm_only=False
+) -> dict:
     """Run one already approved job. The signature must bind source and data hashes."""
     cfg = Settings(**{k: config[k] for k in (f.name for f in fields(Settings)) if k in config})
     if not job["signature"] or not job["id"] or job["joint_steps"] < 0 or job["wd"] < 0:
@@ -180,7 +253,12 @@ def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> d
     warm_source = job.get("warm_start")
     if job.get("phase") == "O" and not warm_source:
         raise ValueError("Order ablation requires a paired warm-start")
-    if not warm_source and job["warm_steps"] <= 0:
+    fork = job["phase"] == "C"
+    if warm_only and job["phase"] != "V":
+        raise ValueError("Only V has a separate warm-up review")
+    if fork and (warm_source or job["warm_steps"] or not job["order"]):
+        raise ValueError("C requires a paired parent and a new order head")
+    if not warm_source and not fork and job["warm_steps"] <= 0:
         raise ValueError("Missing warm-up")
     if warm_source and (job["order"] or not job["joint_steps"]):
         raise ValueError("Stage 1 reuse allowed only for order ablation")
@@ -197,18 +275,30 @@ def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> d
         write_json(marker, dict(identity=identity, id=job["id"], config=asdict(cfg)))
     resume = Resume(output, identity)
     recovered = resume.restore()
+    if job["phase"] == "V" and not warm_only:
+        prior = json.loads((output / "warm-done.json").read_text())
+        if (
+            not recovered
+            or not recovered["gate"]
+            or prior["signature"] != job["signature"]
+            or recovered["stage1_sha256"] != prior["stats"]["stage1_sha256"]
+        ):
+            raise ValueError("V joint phase requires its verified warm-up state")
     elapsed = recovered["elapsed"] if recovered else 0.0
+    peak_mib = recovered.get("peak_mib", 0.0) if recovered else 0.0
 
     def clock():
         return elapsed + time.monotonic() - start
 
     def log(payload):
+        nonlocal peak_mib
         peak = (
             torch.cuda.max_memory_allocated(device) / 2**20
             if torch.device(device).type == "cuda"
             else 0.0
         )
-        line = json.dumps(dict(payload, seconds=clock(), peak_mib=peak), allow_nan=False)
+        peak_mib = max(peak, peak_mib)
+        line = json.dumps(dict(payload, seconds=clock(), peak_mib=peak_mib), allow_nan=False)
         with (output / "train.jsonl").open("a", encoding="utf8") as fp:
             print(line, file=fp)
         print(line, flush=True)
@@ -221,8 +311,17 @@ def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> d
     stage1 = output / "stage1.pt"
     log(dict(event="start", job=job["id"], resuming=bool(recovered)))
     train = Bank(sets["train"], fmts, device, sets["alternate"] if job["joint_steps"] else None)
-    dev = Bank(sets["dev"], fmts, device)
-    if job["joint_steps"]:
+    mode = job.get("mode", "dynamic")
+    primary = "dw" if mode == "dynamic" or job["phase"] == "W" else "dv"
+    panels = {}
+
+    def panel(name):
+        if name not in panels:
+            panels[name] = Bank(sets[name], fmts, device)
+        return evaluate(net, panels[name], binding_only=True)
+
+    if job["joint_steps"] and not warm_only:
+        dev = Bank(sets["dev"], fmts, device)
         dev4 = Bank(sets["dev4"], fmts, device)
         fresh = Bank(sets["fresh"], fmts, device)
 
@@ -246,6 +345,10 @@ def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> d
             matched=evaluate(net, dev, limit=None if full else 160, detailed=t == cap),
             dev4=evaluate(net, dev4),
         )
+        if job["phase"] in ("V", "B", "C") and (
+            t in (0, 2000, 4000, 8000, 16000, cap - 16000, cap - 8000, cap)
+        ):
+            stats["dv"] = panel("dv")
         if t == cap:
             stats["controls"] = {}
             for fmt, result in stats["matched"].items():
@@ -257,17 +360,24 @@ def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> d
         write_json(output / "frames" / f"{t:06d}.json", stats)
         log(dict(event="frame", step=t, dev4_J={k: v["J"] for k, v in stats["dev4"].items()}))
 
-    gate = _restore_decoder(net, job, stage1, identity, metadata, recovered)
-    token_totals = recovered["token_totals"] if recovered else {"1": 0, "2": 0}
-    first_stage = recovered["stage"] if recovered else (2 if warm_source else 1)
-    for stage in range(first_stage, 3):
+    if fork:
+        from .fork import restore_parent
+
+        gate, token_totals, padding_totals = restore_parent(net, job, stage1, recovered)
+    else:
+        gate = _restore_decoder(net, job, stage1, identity, metadata, recovered)
+        token_totals = recovered["token_totals"] if recovered else {"1": 0, "2": 0}
+        padding_totals = recovered["padding_totals"] if recovered else {"1": 0, "2": 0}
+    first_stage = recovered["stage"] if recovered else (2 if warm_source or fork else 1)
+    for stage in range(first_stage, 2 if warm_only else 3):
         warm = stage == 1
         cap = job["warm_steps"] if warm else job["joint_steps"]
         if cap == 0:
             break
+        schedule_cap = CAP if warm else cap
         head = None if warm or not job["order"] else head_init(seed_for(seed, "order")).to(device)
         opt, params = optimizer(
-            net, head, job["wd"] if warm else cfg.joint_wd, rate(cfg, 1, cap, warm)
+            net, head, job["wd"] if warm else cfg.joint_wd, rate(cfg, 1, schedule_cap, warm)
         )
         step0 = 0
         streak = 0
@@ -285,7 +395,7 @@ def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> d
         running = {}
         count = 0
         for t in range(step0 + 1, cap + 1):
-            lr = rate(cfg, t, cap, warm)
+            lr = rate(cfg, t, schedule_cap, warm)
             stats = update(
                 net, head, opt, params, train.batches(t, seed, warm, cfg.microbatch), warm, lr
             )
@@ -299,6 +409,7 @@ def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> d
                 or (warm and t % cfg.gate_every == 0)
             ):
                 token_totals[str(stage)] += int(running.pop("tokens").item())
+                padding_totals[str(stage)] = 64 * t * train.x.size(1) - token_totals[str(stage)]
                 means = {k: v.item() / count for k, v in running.items()}
                 log(
                     dict(
@@ -317,25 +428,27 @@ def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> d
                 running = {}
                 count = 0
             if warm and (t % cfg.gate_every == 0 or t == cap):
-                rates = evaluate(net, dev, binding_only=True)
+                rates = panel(primary)
                 minimum = min(r["bind"] for r in rates.values())
                 streak = streak + 1 if minimum >= cfg.gate_rate else 0
                 passed = streak >= cfg.gate_patience
                 record = dict(step=t, formats=rates, minimum=minimum, streak=streak, passed=passed)
+                record["probe"] = panel("probe")
+                if job["phase"] == "V" and mixed:
+                    record["dv"] = panel("dv")
                 write_json(output / "gates" / f"{t:06d}.json", record)
                 log(dict(event="gate", step=t, minimum=minimum, streak=streak))
-                if passed or t == cap:
-                    status = "PASS" if passed else "BELOW_GATE_24K"
-                    gate = dict(
-                        gate_step=t,
-                        gate_status=status,
-                        gate_min=minimum,
-                        gate_rates={k: v["bind"] for k, v in rates.items()},
-                    )
+                if (mode == "dynamic" and passed) or t == cap:
+                    gate = _finish_gate(job, output, record)
                     warm_digest = save(
                         stage1,
                         dict(
                             kind="stage1",
+                            phase=job["phase"],
+                            job_id=job["id"],
+                            tau=job.get("tau"),
+                            token_totals=token_totals,
+                            padding_totals=padding_totals,
                             model=net.base.state_dict(),
                             gate=gate,
                             identity=identity,
@@ -355,6 +468,8 @@ def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> d
                     streak=streak,
                     stage1_sha256=warm_digest,
                     elapsed=clock(),
+                    padding_totals=padding_totals,
+                    peak_mib=peak_mib,
                     token_totals=token_totals,
                 )
             if warm and gate:
@@ -362,11 +477,24 @@ def run_job(job: dict, sets: dict, output: Path, device: str, config: dict) -> d
     summary = dict(
         job=job["id"],
         identity=identity,
-        joint_steps=job["joint_steps"],
+        joint_steps=0 if warm_only else job["joint_steps"],
+        padding_totals=padding_totals,
+        peak_mib=peak_mib,
         stage1_sha256=digest(stage1),
         wall_seconds=clock(),
         token_totals=token_totals,
         **gate,
     )
+    if fork:
+        summary["parent_sha256"] = job["parent_sha256"]
+    if summary["joint_steps"]:
+        last = json.loads((output / "frames" / f"{job['joint_steps']:06d}.json").read_text())
+        summary["final_bind"] = {f: r["bind"] for f, r in last["matched"].items()}
+        if job["phase"] in ("B", "C"):
+            summary["retention"] = {
+                str(t): json.loads(p.read_text())["dv"][job["fmt"]]["bind"]
+                for t in (0, 2000, 4000, 8000, 16000, 112000, 120000, 128000)
+                if (p := output / "frames" / f"{t:06d}.json").is_file()
+            }
     log(dict(event="done", **summary))
     return summary

@@ -26,7 +26,17 @@ def study():
         if not isinstance(group, list) or len(group) != count:
             raise ValueError(f"Expected one seed per block in {phase}")
     roots = seeds["W"] + seeds["V"] + seeds["formal"]
-    roots += [seeds[k] for k in ("data_seed", "test_seed", "bootstrap_seed", "rq3_seed")]
+    roots += [
+        seeds[k]
+        for k in (
+            "data_seed",
+            "panel_seed",
+            "probe_seed",
+            "test_seed",
+            "bootstrap_seed",
+            "rq3_seed",
+        )
+    ]
     if any(type(s) is not int or not 0 <= s < 2**32 for s in roots):
         raise ValueError("Use nonnegative 32-bit integer seeds")
     if len(set(roots)) != len(roots):

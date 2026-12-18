@@ -1,4 +1,4 @@
-"""CPU-only RQ2 unit checks on a hand-built fixture. No optimizer steps."""
+"""CPU-only RQ2 checks, including optimizer steps on a hand-built fixture."""
 
 import importlib.util
 from pathlib import Path
@@ -136,6 +136,36 @@ class TrainingChecks(unittest.TestCase):
         loss.backward()
         for p in (head[1].weight, arm.base.answer.weight, arm.base.blocks[1].qkv.weight):
             self.assertTrue(torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0)
+
+    def test_binding_decay_only_updates_participating_rows(self):
+        from ci_rasp.rq2.preflight import _binding_guard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for wd in (0.1, 0.3):
+                with self.subTest(wd=wd):
+                    result = _binding_guard("cpu", tmp, wd)
+                    self.assertEqual(result, dict(wd=wd, fused=False, checkpoint_verified=True))
+
+    def test_preflight_detects_decay_regression_after_resume(self):
+        from unittest.mock import patch
+        from ci_rasp.rq2.preflight import _binding_guard
+
+        protected = worker._binding_step
+
+        @torch.no_grad()
+        def corrupt(base, opt, absent):
+            protected(base, opt, absent)
+            if opt.state[base.blocks[1].qkv.weight]["step"].item() == 2:
+                target(base)[row].mul_(0.99)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "_binding_step", corrupt):
+            for target, row, name in (
+                (lambda m: m.blocks[1].qkv.weight, 64, "blocks.1.qkv.weight"),
+                (lambda m: m.literal.weight, 19, "literal.weight"),  # XML opener absent in MD
+                (lambda m: m.name.weight, 128, "name.weight"),
+            ):
+                with self.subTest(name=name), self.assertRaisesRegex(FloatingPointError, name):
+                    _binding_guard("cpu", tmp, 0.3)
 
     def test_order_resume_preserves_local_stage1(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -4,12 +4,13 @@ from pathlib import Path
 
 from .matrix import jobs
 from .policy import release_id, study
-from .scoring import FORMATS, choose_warm, frames, gate, stability
+from .scoring import FORMATS, frames, stability
+from .rq2 import windows as w
 from .storage import fingerprint, read, sha
 from .study import upstream
 
 
-# These values must agree with choose_warm, gate, stability and the frozen protocol.
+# Totals are checked in addition to the per-arm and per-cell rules in windows.py.
 PROMOTION = dict(
     w_min_pass=60,
     w_min_per_cell=3,
@@ -31,41 +32,13 @@ def _panel(panel, active, size, metric):
     return rates
 
 
-def _warm(job, stats, record, active, sizes):
-    series = {}
-    streak = 0
-    last = stats["gate_step"]
-    if last not in range(2000, 24001, 1000):
-        raise ValueError("Invalid binding checkpoint")
-    for step in range(1000, last + 1, 1000):
-        row = record("gates", step)
-        rates = _panel(row["formats"], active, sizes["dev"], "bind")
-        series[step] = rates
-        minimum = min(rates.values())
-        streak = streak + 1 if minimum >= 0.95 else 0
-        if (
-            row["minimum"] != minimum
-            or row["streak"] != streak
-            or row["passed"] is not (streak >= 2)
-        ):
-            raise ValueError("Gate counters disagree with binding measurements")
-    first, status = gate(series, job["fmt"])
-    if (
-        first != last
-        or status != stats["gate_status"]
-        or series[first] != stats["gate_rates"]
-        or min(series[first].values()) != stats["gate_min"]
-    ):
-        raise ValueError("Warm-up completion differs from first qualifying checkpoint or cap")
-    return first, status, stats["gate_min"]
-
-
 def _v_row(job, status, record, active, sizes):
     end = job["joint_steps"]
     mixed = job["fmt"] == "mix"
     spacing = 4000 if mixed else 2000
     series = {}
     retained = True
+    binding = {}
     for step in range(0, end + 1, 2000) if mixed else frames(end):
         frame = record("frames", step)
         full = step % 8000 == 0
@@ -73,51 +46,37 @@ def _v_row(job, status, record, active, sizes):
             raise ValueError("Unexpected matched-panel schedule")
         _panel(frame["dev4"], active, sizes["dev4"], "J")
         rates = _panel(frame["matched"], active, sizes["dev"] if full else 160, "bind")
-        if step in (end - 16000, end - 8000, end):
+        late = step in (end - 16000, end - 8000, end)
+        if "tau" in job and (late or step in (0, 2000, 4000, 8000, 16000)):
+            rates = _panel(frame["dv"], active, 1000, "bind")
+            binding[str(step)] = rates
+        if late:
             retained &= min(rates.values()) >= 0.95
         if not mixed or step % spacing == 0:
             fresh = _panel(frame["fresh"], active, sizes["fresh"], "J")
             series[step] = sum(fresh.values()) / len(fresh)
+    diagnostics = {}
+    if binding:
+        early = [0, 2000, 4000, 8000, 16000]
+        for f in sorted(active):
+            trough = min(early, key=lambda t: binding[str(t)][f])
+            low = binding[str(trough)][f]
+            rate = binding[str(end)][f]
+            diagnostics[f] = dict(
+                minimum_step=trough,
+                minimum=low,
+                final=rate,
+                recovered_95=rate >= 0.95 if low < 0.95 else None,
+            )
     return dict(
         id=job["id"],
+        binding=binding,
+        early_binding=diagnostics,
         cell=job["id"].split("-", 1)[1],
         gate=status == "PASS",
         retained=retained,
         **stability(series, end, spacing),
     )
-
-
-def _evidence(dev, files, release, sizes, phase, wd=None):
-    expected = list(jobs(phase, wd))
-    for job in expected:
-        job["signature"] = fingerprint([job, files["banks/manifest.json"], release])
-    if len(expected) != {"W": 128, "V": 32}[phase] or read(dev / f"{phase}-jobs.json") != expected:
-        raise ValueError(f"Incorrect paired {phase} matrix or development identity")
-    for job in expected:
-        run = f"runs/{job['id']}/"
-        if run + "done.json" not in files:
-            raise ValueError("Missing development job receipt")
-        done = read(dev / run / "done.json")
-        stats = done["stats"]
-        if (
-            done["signature"] != job["signature"]
-            or stats["job"] != job["id"]
-            or stats["joint_steps"] != job["joint_steps"]
-        ):
-            raise ValueError("Job completion mismatch")
-
-        def record(kind, step):
-            name = f"{kind}/{step:06d}.json"
-            if run + name not in files or files[run + name] != done["snapshots"].get(name):
-                raise ValueError("Missing or unverified development frame")
-            row = read(dev / run / name)
-            if row["step"] != step:
-                raise ValueError("Frame step mismatch")
-            return row
-
-        active = set(FORMATS) if job["fmt"] == "mix" else {job["fmt"]}
-        warm = _warm(job, stats, record, active, sizes)
-        yield job, warm if phase == "W" else _v_row(job, warm[1], record, active, sizes)
 
 
 def _checks(rows):
@@ -136,48 +95,220 @@ def _checks(rows):
     return checks, counts
 
 
+DESIGN = dict(
+    version="abc",
+    panel_views=1000,
+    w_min_per_arm=30,
+    w_min_per_cell=3,
+    stable_frames=3,
+    min_hits=w.GATE,
+    high_hits=w.HIGH,
+    max_drop=160,
+    high_max_drop=240,
+    v_min_per_arm=15,
+    v_b_floor=w.FLOOR,
+    c_review_below=7200,
+    c_seed_blocks=6,
+    c_authorization="manual",
+)
+
+
+def validate_policy(cfg):
+    train = cfg["training"]
+    if (
+        cfg["binding_design"] != DESIGN
+        or cfg["promotion"] != PROMOTION
+        or cfg["warm_steps"] != w.CAP
+        or cfg["single_steps"] != 128000
+        or cfg["mixed_steps"] != 128000
+        or (train["gate_every"], train["gate_patience"], train["gate_rate"]) != (w.STEP, 2, 0.95)
+        or tuple(cfg["seeds"]["W"]) != w.W_SEEDS
+        or tuple(cfg["seeds"]["V"]) != w.V_SEEDS
+        or (train["warm_peak"], train["decay_start"], train["warmup"], train["lr_floor"])
+        != (0.0003, 12000, 500, 0.00003)
+    ):
+        raise ValueError("Unknown binding design or promotion policy")
+
+
+def _evidence(dev, release, phase, wd=None, tau=None, *, files=None, joint=False):
+    expected = list(jobs(phase, wd, tau))
+    bank = sha(dev / "banks/manifest.json")
+    for job in expected:
+        job["signature"] = fingerprint([job, bank, release])
+    if (
+        len(expected) != {"W": 128, "V": 32, "VP": 2}[phase]
+        or read(dev / f"{phase}-jobs.json") != expected
+    ):
+        raise ValueError(f"Incorrect paired {phase} matrix or development identity")
+    for job in expected:
+        run = f"runs/{job['id']}/"
+        path = run + ("warm-done.json" if phase == "V" and not joint else "done.json")
+        if files is not None and path not in files:
+            raise ValueError("Missing development job receipt")
+        done = read(dev / path)
+        stats = done["stats"]
+        if (
+            done["signature"] != job["signature"]
+            or stats["job"] != job["id"]
+            or stats["joint_steps"] != (job["joint_steps"] if joint else 0)
+            or stats["stage1_sha256"] != done["snapshots"]["stage1.pt"]
+        ):
+            raise ValueError("Job completion mismatch")
+        if joint:
+            prior = read(dev / run / "warm-done.json")
+            if any(
+                prior["stats"][k] != stats[k]
+                for k in ("gate_step", "gate_status", "gate_rates", "stage1_sha256")
+            ):
+                raise ValueError("V did not use its accepted checkpoint")
+
+        def record(kind, step):
+            key = f"{kind}/{step:06d}.json"
+            path = dev / run / key
+            actual = sha(path) if files is None else files.get(run + key)
+            if not actual or actual != done["snapshots"].get(key):
+                raise ValueError("Missing or unverified development frame")
+            row = read(path)
+            if row["step"] != step:
+                raise ValueError("Frame step mismatch")
+            return row
+
+        active = set(FORMATS) if job["fmt"] == "mix" else {job["fmt"]}
+        if joint:
+            yield job, record, active
+            continue
+        step = stats["gate_step"]
+        if step not in range(2000, job["warm_steps"] + 1, 1000) or (
+            job["mode"] != "dynamic" and step != job["warm_steps"]
+        ):
+            raise ValueError("Invalid warm-up duration")
+
+        def hits(panel):
+            _panel(panel, active, 1000, "bind")
+            if any(
+                r["questions"] != 8000 or r["bind"] != r["hits"] / 8000 for r in panel.values()
+            ):
+                raise ValueError("Inconsistent binding counts")
+            return {f: r["hits"] for f, r in panel.items()}
+
+        primary, dv = {}, {}
+        streak = 0
+        for t in range(1000, step + 1, 1000):
+            row = record("gates", t)
+            primary[t] = hits(row["formats"])
+            hits(row["probe"])
+            minimum = min(primary[t].values()) / 8000
+            streak = streak + 1 if minimum >= 0.95 else 0
+            if (
+                row["minimum"] != minimum
+                or row["streak"] != streak
+                or row["passed"] is not (streak >= 2)
+            ):
+                raise ValueError("Inconsistent gate counters")
+            if phase == "V" and job["fmt"] == "mix":
+                dv[t] = hits(row["dv"])
+        if stats["gate_min"] != minimum or stats["gate_rates"] != {
+            f: n / 8000 for f, n in primary[step].items()
+        }:
+            raise ValueError("Inconsistent gate endpoint")
+        if phase == "V":
+            yield (job, primary, dv) if dv else (job, {}, primary)
+        else:
+            yield job, primary
+
+
+def w_selection(dev, release, files=None):
+    selection = w.select_w(_evidence(dev, release, "W", files=files))
+    return dict(
+        **selection,
+        selected_wd=selection["wd"],
+        schedule="prefix-24000",
+        panels_sha256=sha(dev / "panels.json"),
+    )
+
+
+def v_warm(dev, release, wd, tau, files=None):
+    warm = w.accept_v(_evidence(dev, release, "V", wd, tau, files=files), wd, tau)
+    parents = w.parent_minima(_evidence(dev, release, "VP", wd, tau, files=files), tau)
+    return dict(**warm, c_parent=parents)
+
+
+def v_joint(dev, release, warm, files=None):
+    passed = {(r["seed"], r.get("cell", r.get("fmt"))): r["passed"] for r in warm["details"]}
+    rows = []
+    for job, record, active in _evidence(
+        dev, release, "V", warm["wd"], warm["tau"], files=files, joint=True
+    ):
+        key = f"L{job['depth']}-{job['pe']}" if job["fmt"] == "mix" else job["fmt"]
+        status = "PASS" if passed[job["seed"], key] else "FAIL"
+        rows.append(_v_row(job, status, record, active, study()["data"]))
+    return rows
+
+
 def decide(dev: Path) -> dict:
-    """Return an aggregate decision. A broken record raises before any promotion."""
+    """Reconstruct both decisions from verified panels before any formal run."""
     cfg = study()
+    validate_policy(cfg)
     release = release_id()
     receipt = upstream(dev, "development")
     files = receipt["files"]
     required = {
         "banks/manifest.json",
+        "panels.json",
         "W-jobs.json",
         "V-jobs.json",
+        "VP-jobs.json",
         "W-selection.json",
         "V-review.json",
+        "V-warm.json",
         "warm.csv",
         "controls.json",
     }
-    if cfg["promotion"] != PROMOTION or read(dev / "identity.json")["release"] != release:
-        raise ValueError("Unknown promotion policy or development release")
-    if not required.issubset(files):
-        raise ValueError("Incomplete development receipt")
-    candidates = {0.1: {}, 0.3: {}}
-    for job, warm in _evidence(dev, files, release, cfg["data"], "W"):
-        cell = (job["depth"], job["pe"], job["fmt"])
-        candidates[job["wd"]][cell, job["block"]] = warm
-    wd = choose_warm(candidates)
-    if wd is None or wd != receipt["wd"] or wd != read(dev / "W-selection.json")["selected_wd"]:
-        raise ValueError("V requires the eligible global W selection")
-    rows = [row for _, row in _evidence(dev, files, release, cfg["data"], "V", wd)]
-    checks, counts = _checks(rows)
+    if read(dev / "identity.json")["release"] != release or not required.issubset(files):
+        raise ValueError("Incomplete or incompatible development receipt")
+    select = w_selection(dev, release, files)
+    wd, tau = select["wd"], select["tau"]
+    if (
+        not wd
+        or wd != receipt["wd"]
+        or tau != receipt["tau"]
+        or select != read(dev / "W-selection.json")
+    ):
+        raise ValueError("V requires the original W selection")
+    warm = v_warm(dev, release, wd, tau, files)
+    if warm != read(dev / "V-warm.json"):
+        raise ValueError("V warm review inconsistent")
+    checks, counts = warm["checks"].copy(), warm["counts"].copy()
+    rows = []
+    if warm["approved"]:
+        rows = v_joint(dev, release, warm, files)
+        joint_checks, joint_counts = _checks(rows)
+        checks.update(joint_checks)
+        counts.update(joint_counts)
+    elif any(path.startswith("runs/V0") and path.endswith("/done.json") for path in files):
+        raise ValueError("Unexpected V joint jobs after failed first gate")
     review = read(dev / "V-review.json")
-    eligible = checks["gate"] and checks["retained"]
+    eligible = all(checks.values())
     if (
         rows != review["jobs"]
+        or review["tau"] != tau
         or review["review_eligible"] is not eligible
         or receipt["review_eligible"] is not eligible
     ):
         raise ValueError("V review disagrees with the original development measures")
-    counts["w_pass"] = sum(status == "PASS" for _, status, _ in candidates[wd].values())
+    chosen = next(r for r in select["candidates"] if (r["wd"], r["tau"]) == (wd, tau))
+    counts["w_pass"] = chosen["a_pass"] + chosen["b_pass"]
+    parents = dict(W=select["c_parent"], V=warm["c_parent"])
+    minimum = {f: min(r["minimum"][f] for r in parents.values()) for f in FORMATS}
     return dict(
-        approved=all(checks.values()),
+        approved=eligible,
         wd=wd,
+        tau=tau,
         development_sha256=sha(dev / "complete.json"),
         checks=dict(warm=True, **checks),
         counts=counts,
-        reasons=[key for key, passed in checks.items() if not passed],
+        reasons=[k for k, v in checks.items() if not v],
+        c_parent=dict(
+            **parents, minimum=minimum, below_90=[f for f, x in minimum.items() if x < 0.90]
+        ),
     )

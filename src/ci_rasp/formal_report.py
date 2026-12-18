@@ -8,7 +8,17 @@ from pathlib import Path
 
 from .matrix import specs
 from .policy import release_id
-from .round_report import AGGREGATES, _archive, _csv, _diagnostics, _numbers, _optional
+from .round_report import (
+    _aggregates,
+    _archive,
+    _csv,
+    _diagnostics,
+    _numbers,
+    _optional,
+    _partial,
+    _public,
+    _windows,
+)
 from .storage import fingerprint, read, sha
 from .study import upstream
 
@@ -29,10 +39,8 @@ def _checked(folder, stage, names, release, parent=None):
     receipt = upstream(folder, stage)
     if parent is not None and receipt.get("parent") != fingerprint(parent):
         raise ValueError(f"Wrong parent receipt for {stage}")
-    if stage == "confirmation" and receipt["stages"] != ["A", "B"]:
-        raise ValueError("Expected A and B confirmation")
     result = {}
-    for name in names:
+    for name in _aggregates(receipt) if stage == "development" else names:
         data = (folder / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != receipt["files"].get(name):
             raise ValueError(f"Missing or changed {stage} aggregate")
@@ -40,10 +48,12 @@ def _checked(folder, stage, names, release, parent=None):
     return receipt, result
 
 
-def _progress(main):
-    """Return durable A/B cursors for interrupted and completed jobs."""
+def _progress(main, stages):
+    """Return durable cursors only for the assigned matrix."""
+    if (main / "runs").is_symlink():
+        raise ValueError("Redirected training records")
     rows = [["id", "done", "resume_stage", "resume_step", "gate_step", "gate_min", "wall_seconds"]]
-    counts = {"A": 0, "B": 0}
+    counts = dict.fromkeys(stages, 0)
     for phase in counts:
         for job in specs(phase):
             root = main / "runs" / job["id"]
@@ -68,26 +78,17 @@ def _json(obj):
     return (json.dumps(obj, indent=2, allow_nan=False) + "\n").encode()
 
 
-# The controller records only aggregates. Keep this independent allowlist so a
-# future addition to local telemetry cannot export host paths or identifiers.
-_PUBLIC = set(
-    """
-    release phase attempt wall_seconds offline passed tests skipped python numpy
-    torch free_gib gpu cuda tf32 devices device name total_mib free_mib peak_mib
-    seconds profiles depth pe fmt warm joint binding src dst bind grad_norm tokens
-    ci order acc checkpoint_verified max_logit_error ji_slots approved wd
-    development_sha256 checks counts reasons gate gate_cells retained retained_cells
-    stable w_pass
-""".split()
-)
-
-
-def _public(value):
-    if isinstance(value, dict):
-        return {k: _public(v) for k, v in value.items() if k in _PUBLIC}
-    if isinstance(value, list):
-        return [_public(v) for v in value]
-    return value
+def _choice(path, decision_digest):
+    data = path.read_bytes()
+    choice = json.loads(data)
+    if (
+        not isinstance(choice, dict)
+        or set(choice) != {"decision_sha256", "include_c"}
+        or type(choice["include_c"]) is not bool
+        or choice["decision_sha256"] != decision_digest
+    ):
+        raise ValueError("Invalid C choice or stale decision")
+    return choice["include_c"], data
 
 
 def package_formal(root: Path, *, status: str, phase: str, reason: str | None = None) -> Path:
@@ -96,13 +97,20 @@ def package_formal(root: Path, *, status: str, phase: str, reason: str | None = 
         raise ValueError("Unknown RQ2 return status")
     root = Path(root)
     dev, main, score = (root / name for name in ("rq2-dev", "rq2-main", "rq2-score"))
-    if any(d.is_symlink() for d in (dev, main, score)):
+    choice_path = root / "c-choice.json"
+    if not root.is_absolute() or any(
+        d.is_symlink() for d in (root, dev, main, score, choice_path, root / "decision.json")
+    ):
         raise ValueError("Redirected RQ2 directory")
     release = release_id()
     decision = _optional(root / "decision.json")
+    pending = status == "REVIEW" and phase == "C-review"
+    if status == "REVIEW" and (main.exists() or score.exists() or choice_path.exists()):
+        raise ValueError("A review must precede confirmation")
     if status != "STOPPED" and (
         decision.get("release") != release
-        or decision.get("approved") is not (status == "COMPLETE")
+        or decision.get("approved") is not (status == "COMPLETE" or pending)
+        or (pending and type(decision.get("tau")) is not int)
     ):
         raise ValueError("Missing or incompatible gate decision")
     files = {"dev/preflight.json": _json(_public(_optional(dev / "preflight.json")))}
@@ -117,11 +125,23 @@ def package_formal(root: Path, *, status: str, phase: str, reason: str | None = 
     receipts = {}
     counts = {}
     incomplete = []
+    stages = ["A", "B"]
+    windows = []
+    include_c = None
+    choice_digest = None
     try:
+        if choice_path.exists():
+            if decision.get("approved") is not True or type(decision.get("tau")) is not int:
+                raise ValueError("C choice without an approved W/V decision")
+            include_c, raw = _choice(choice_path, decision_digest)
+            files["c-choice.json"] = raw
+            choice_digest = hashlib.sha256(raw).hexdigest()
+            if include_c:
+                stages += ["P", "C"]
         counts, diagnostics = _diagnostics(dev)
         files.update({"dev/" + name: data for name, data in diagnostics.items()})
         if main.is_dir() and status != "REVIEW":
-            jobs, files["main/jobs.csv"] = _progress(main)
+            jobs, files["main/jobs.csv"] = _progress(main, stages)
             counts.update(jobs)
     except (OSError, ValueError, TypeError, AttributeError):
         if status != "STOPPED":
@@ -130,20 +150,37 @@ def package_formal(root: Path, *, status: str, phase: str, reason: str | None = 
 
     if not (dev / "complete.json").is_file():
         # W may legitimately stop before a development receipt exists.
-        if status == "COMPLETE" or (status == "REVIEW" and decision.get("development_sha256")):
+        if (
+            pending
+            or status == "COMPLETE"
+            or (status == "REVIEW" and decision.get("development_sha256"))
+        ):
             raise ValueError("Development receipt missing")
-        selection = _optional(dev / "W-selection.json")
-        if "selected_wd" in selection and selection["selected_wd"] in (None, 0.1, 0.3):
-            files["dev/W-selection.json"] = _json({"selected_wd": selection["selected_wd"]})
-            warm = dev / "warm.csv"
-            if warm.is_file() and not warm.is_symlink():
-                files["dev/warm.csv"] = warm.read_bytes()
+        data = _partial(dev)
+        windows = _windows(data)
+        files.update({"dev/" + k: v for k, v in data.items()})
     else:
         try:
-            development, data = _checked(dev, "development", AGGREGATES, release)
+            development, data = _checked(dev, "development", (), release)
             digest = sha(dev / "complete.json")
             if decision.get("development_sha256") != digest:
                 raise ValueError("Decision does not match the development receipt")
+            if "tau" in decision or "tau" in development:
+                w = json.loads(data["W-selection.json"])
+                v = json.loads(data["V-warm.json"])
+                parent = decision.get("c_parent", {})
+                if (
+                    type(decision.get("tau")) is not int
+                    or any(
+                        (r.get("tau"), r.get("wd")) != (decision["tau"], decision["wd"])
+                        for r in (development, w, v)
+                    )
+                    or decision["approved"] is not development["review_eligible"]
+                    or parent.get("W") != w["c_parent"]
+                    or parent.get("V") != v["c_parent"]
+                ):
+                    raise ValueError("Inconsistent W/V selection")
+            windows = _windows(data)
             receipts["development"] = digest
             files.update({"dev/" + k: v for k, v in data.items()})
             if status == "COMPLETE" or (
@@ -159,6 +196,16 @@ def package_formal(root: Path, *, status: str, phase: str, reason: str | None = 
                 )
                 if training.get("decision_sha256") != decision_digest:
                     raise ValueError("Training receipt does not match the development decision")
+                if training["stages"] != stages or (
+                    "tau" in decision
+                    and (
+                        include_c is None
+                        or training.get("choice_sha256") != choice_digest
+                        or decision["tau"] != training.get("tau")
+                        or decision["wd"] != training.get("wd")
+                    )
+                ):
+                    raise ValueError("Training roster does not match the C choice")
                 receipts["confirmation"] = sha(main / "complete.json")
                 files.update({"main/" + k: v for k, v in data.items()})
                 if status == "COMPLETE":
@@ -177,6 +224,8 @@ def package_formal(root: Path, *, status: str, phase: str, reason: str | None = 
             reason=reason,
             release=release,
             decision_sha256=decision_digest,
+            choice_sha256=choice_digest,
+            include_c=include_c,
             completed=counts,
             receipt_sha256=receipts,
             omitted=incomplete,
@@ -187,14 +236,31 @@ def package_formal(root: Path, *, status: str, phase: str, reason: str | None = 
         "REVIEW": "The development gate stopped the run. Review decision.json before proceeding.",
         "STOPPED": "The run stopped early. Check the private job log and saved progress.",
     }[status]
+    if pending:
+        action = (
+            "W and V passed. Review the parent minima and explicitly include or omit C "
+            "before starting formal training or independent scoring."
+        )
     lines = ["# CI-RASP · RQ2", "", f"**{status}** · {phase}", "", action]
     if reason:
         lines.extend(["", reason])
+    lines += windows
+    if include_c is not None:
+        lines.extend(
+            [
+                "",
+                (
+                    "C was included (6 parents, 48 branches)."
+                    if include_c
+                    else "C was omitted by choice."
+                ),
+            ]
+        )
     if counts:
         lines.extend(["", "| Stage | Completed jobs |", "|---|---:|"])
         lines.extend(f"| {key} | {n} |" for key, n in counts.items())
     if decision.get("counts"):
-        measures = decision["counts"]
+        measures = _public(decision["counts"])
         lines += ["", "## Development checks", ""]
         for k, label, total in (
             ("w_pass", "Selected W setting", 64),

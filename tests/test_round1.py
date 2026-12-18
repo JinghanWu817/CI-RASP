@@ -8,9 +8,6 @@ import pytest
 
 from ci_rasp import round1, study
 from ci_rasp.cli import main
-from ci_rasp.formats import FORMATS
-from ci_rasp.matrix import jobs
-from ci_rasp.scoring import frames
 from ci_rasp.policy import ROOT, release_id, require_approval
 from ci_rasp.storage import read, write
 
@@ -19,7 +16,7 @@ def _cmd(work):
     return ["round1", "--workdir", str(work), "--approve-development"]
 
 
-def test_opt_in_and_phase_boundaries(tmp_path, monkeypatch):
+def test_opt_in_and_phase_boundaries(tmp_path, monkeypatch, simulated_release):
     assert round1.PIN.read_text().strip() == release_id()
     for argv in (_cmd(tmp_path)[:-1], _cmd(ROOT), _cmd(Path("relative"))):
         with pytest.raises(SystemExit):
@@ -49,7 +46,7 @@ def test_offline_requires_every_test_module_and_no_skips(tmp_path):
 
 
 @pytest.fixture
-def simulator(monkeypatch):
+def simulator(monkeypatch, simulated_release):
     events = []
     config = {"W": True, "V": True, "gpu": True}
 
@@ -65,59 +62,12 @@ def simulator(monkeypatch):
             passed=True, tf32=False, cuda="mock", devices=[dict(device=d) for d in devices]
         )
 
-    def prepare(bankdir, phase, seed):
-        assert phase == "development"
-        events.append("banks")
-        write(bankdir / "manifest.json", {"fixture": True})
+    from abc_fixtures import simulate
 
-    def fixture(path, data):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data))
-
-    def phase(folder, bankdir, approval, devices, label, wd=None):
-        events.append(label)
-        assert approval["stage"] == "development" and len(devices) == 4
-        assert (label, wd) in (("W", None), ("V", 0.1))
-        tasks = list(jobs(label, wd))
-        assert len(tasks) == (128 if label == "W" else 32)
-        assert {j["seed"] for j in tasks} == (set(range(100, 104)) if label == "W" else {200, 201})
-        write(folder / f"{label}-jobs.json", tasks)
-        gate = (
-            dict(gate_step=2000, gate_status="PASS", gate_min=0.96)
-            if config["W"]
-            else dict(gate_step=24000, gate_status="BELOW_GATE_24K", gate_min=0.82)
-        )
-        rows = []
-        for job in tasks:
-            root = folder / "runs" / job["id"]
-            fixture(root / "job.json", job)
-            active = FORMATS if job["fmt"] == "mix" else (job["fmt"],)
-            rates = dict.fromkeys(active, gate["gate_min"])
-            cap = job["joint_steps"]
-            stats = dict(job=job["id"], joint_steps=cap, gate_rates=rates, wall_seconds=1, **gate)
-            fixture(root / "done.json", {"stats": stats})
-            rows.append((job, stats))
-            if label == "V":
-                metrics = {k: {"J": 0.5, "bind": 0.96 if config["V"] else 0.7} for k in active}
-                steps = range(100000, 128001, 4000) if job["fmt"] == "mix" else frames()
-                for t in steps:
-                    fixture(
-                        root / "frames" / f"{t:06d}.json",
-                        dict(
-                            step=t,
-                            matched_full=t % 8000 == 0,
-                            fresh=metrics,
-                            matched=metrics,
-                            controls={},
-                        ),
-                    )
-        return rows
-
+    simulate(monkeypatch, events, config)
     monkeypatch.setattr(round1, "_offline", offline)
     monkeypatch.setattr(round1, "run_checks", gpu)
     monkeypatch.setattr(study, "devices", lambda n: [f"cuda:{k}" for k in range(n)])
-    monkeypatch.setattr(study, "prepare", prepare)
-    monkeypatch.setattr(study, "_run_phase", phase)
     return events, config
 
 
@@ -133,11 +83,11 @@ def test_handoff_and_completed_rerun(simulator, tmp_path, eligible):
         status = json.loads(z.read("status.json"))
         assert status["status"] == ("REVIEW" if eligible else "REVIEW_INELIGIBLE")
         assert "receipt.txt" in z.namelist()
-        assert status["completed"] == {"W": 128, "V": 32}
+        assert status["completed"] == {"W": 128, "V": 32, "VP": 2, "V warm-up": 32}
         assert len(json.loads(z.read("V-review.json"))["jobs"]) == 32
-        assert len(z.read("jobs.csv").splitlines()) == 161
+        assert len(z.read("jobs.csv").splitlines()) == 163
     main(_cmd(tmp_path))
-    assert events == ["offline", "gpu", "banks", "W", "V"]
+    assert events == ["offline", "gpu", "banks", "W", "V-warm", "VP", "V"]
     assert len(list(root.glob("*.zip.sha256"))) == 2
     # A damaged receipt must not be repackaged as a success.
     write(root / "controls.json", {"changed": True})
@@ -178,5 +128,5 @@ def test_interrupted_queue_reuses_identity(tmp_path, monkeypatch, simulator):
     monkeypatch.setattr(study, "_run_phase", run)
     main(_cmd(tmp_path))
     assert before == read(root / "identity.json")
-    assert events == ["offline", "gpu", "banks"] * 2 + ["W", "V"]
+    assert events == ["offline", "gpu", "banks"] * 2 + ["W", "V-warm", "VP", "V"]
     assert read(root / "preflight.json")["attempt"] == 2

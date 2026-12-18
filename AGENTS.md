@@ -1,5 +1,5 @@
 # CI-RASP
 
-Use [CODEX_HANDOFF.md](CODEX_HANDOFF.md) for the frozen RQ2 lab run. On the allocated host, `./lab rq2 --workdir "$WORK" --approve-rq2` runs preflight and W/V. Successful checks release A/B and independent scoring. A scientific stop goes back to Jinghan for review. End after the return bundle. O and RQ3 remain out of scope.
+Use [CODEX_HANDOFF.md](CODEX_HANDOFF.md) for the lab run at `rq2-v2.0.0`. Run the shared controller with `./lab rq2 --workdir "$WORK" --approve-development`. This allocation covers preflight and W/V, including two VP traces. Return the aggregate ZIP and SHA-256 sidecar for review, even when all gates pass.
 
-Keep the checkout, thresholds, seeds and budgets fixed. Use `./lab check` for offline code checks. Keep data, checkpoints, logs and approvals outside Git. Resume a scheduler interruption with the original command, environment and paths.
+Keep the release and training settings fixed. Preserve the private work directory outside Git. Resume an interrupted allocation with the original environment, command and paths. Formal runs, the C choice, independent testing and RQ3 await separate instructions.

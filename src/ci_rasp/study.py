@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 from .policy import study, require_approval, ROOT
 from .matrix import jobs
-from .scoring import choose_warm, stability
+from .rq2.panels import split
 from .storage import sha, read, write, verify, identity, exclusive, fingerprint
 from .banks import load_banks, prepare
 
@@ -90,7 +90,7 @@ def dispatch(fn, work, devices, *extra):
     spawn(_worker, args=(fn, queues, devices, extra), nprocs=len(devices), join=True)
 
 
-def _run(queue, device, folder, bankdir):
+def _run(queue, device, folder, bankdir, warm_only=False):
     import torch
     from .rq2.worker import run_job
 
@@ -101,24 +101,35 @@ def _run(queue, device, folder, bankdir):
         out = folder / "runs" / j["id"]
         with exclusive(out / ".lock"):
             identity(out / "job.json", j)
-            if (out / "done.json").exists():
-                result = read(out / "done.json")
+            done_path = out / ("warm-done.json" if warm_only else "done.json")
+            if j["phase"] == "V" and not warm_only:
+                prior = read(out / "warm-done.json")
+                if prior["signature"] != j["signature"]:
+                    raise ValueError("V warm-up signature mismatch")
+                verify(out, prior["snapshots"])
+            if done_path.exists():
+                result = read(done_path)
                 if result["signature"] != j["signature"]:
                     raise ValueError("Mismatched completion")
                 verify(out, result["snapshots"])
             else:
                 if data is None:
                     data = load_banks(bankdir)
+                    panels, manifest = split(data)
+                    if manifest != read(bankdir.parent / "panels.json"):
+                        raise ValueError("Binding panels differ from the development assignment")
+                    data.update(panels)
                 print(f"{device} starting {j['id']}", flush=True)
                 write(out / "started.json", {"unix": time.time(), "device": device})
-                stats = run_job(j, data, out, device, study()["training"])
+                stats = run_job(j, data, out, device, study()["training"], warm_only=warm_only)
                 paths = sorted((out / "snapshots").glob("*.pt")) + [out / "stage1.pt"]
                 paths += [p.with_suffix(".sha256.json") for p in paths]
-                if j["phase"] in ("W", "V"):
+                if j["phase"] in ("W", "V", "VP"):
                     paths += sorted((out / "gates").glob("*.json"))
                     paths += sorted((out / "frames").glob("*.json"))
                 if (
                     j["joint_steps"]
+                    and not warm_only
                     and not (out / "snapshots" / f"{j['joint_steps']:06d}.pt").is_file()
                 ):
                     raise RuntimeError("Missing final decoder")
@@ -127,12 +138,27 @@ def _run(queue, device, folder, bankdir):
                     stats=stats,
                     snapshots={str(p.relative_to(out)): sha(p) for p in paths},
                 )
-                write(out / "done.json", result)
+                write(done_path, result)
                 print(f"{device} finished {j['id']}", flush=True)
 
 
-def _run_phase(folder, bankdir, a, gpus, phase, wd=None):
-    tasks = list(jobs(phase, wd))
+def _run_phase(folder, bankdir, a, gpus, phase, wd=None, tau=None, *, warm_only=False):
+    tasks = list(jobs(phase, wd, tau))
+    if phase == "C":
+        parents = {p["block"]: p for p in jobs("P", wd, tau)}
+        for j in tasks:
+            parent = parents[j["block"]]
+            root = folder / "runs" / parent["id"]
+            done = read(root / "done.json")
+            digest = sha(root / "stage1.pt")
+            if (
+                digest != done["snapshots"]["stage1.pt"]
+                or digest != done["stats"]["stage1_sha256"]
+                or parent["seed"] != j["seed"]
+                or done["stats"]["gate_step"] != tau
+            ):
+                raise ValueError("Wrong mixed warm-up for C")
+            j.update(parent_id=parent["id"], parent_sha256=digest)
     banksum = sha(bankdir / "manifest.json")
     for j in tasks:
         if phase == "O":
@@ -144,47 +170,9 @@ def _run_phase(folder, bankdir, a, gpus, phase, wd=None):
             j["warm_sha256"] = sha(path)
         j["signature"] = fingerprint([j, banksum, a["release"]])
     identity(folder / (phase + "-jobs.json"), tasks)
-    dispatch(_run, tasks, gpus, folder, bankdir)
-    return [(j, read(folder / "runs" / j["id"] / "done.json")["stats"]) for j in tasks]
-
-
-def _review_v(folder, rows):
-    from .rq2.review import trajectory
-
-    report = []
-    for j, r in rows:
-        end = j["joint_steps"]
-        spacing = 4000 if j["fmt"] == "mix" else 2000
-        root = folder / "runs" / j["id"] / "frames"
-        grid = {
-            t: read(root / f"{t:06d}.json") for t in range(end - 32000 + spacing, end + 1, spacing)
-        }
-        rates = {
-            t: sum(m["J"] for m in f["fresh"].values()) / len(f["fresh"]) for t, f in grid.items()
-        }
-        tail = [grid[t] for t in (end - 16000, end - 8000, end)]
-        retained = all(
-            f["matched_full"] and min(m["bind"] for m in f["matched"].values()) >= 0.95
-            for f in tail
-        )
-        report.append(
-            dict(
-                id=j["id"],
-                cell=j["id"].split("-", 1)[1],
-                retained=retained,
-                gate=r["gate_status"] == "PASS",
-                **stability(rates, end, spacing),
-            )
-        )
-
-    def acceptable(k):
-        return sum(r[k] for r in report) >= 30 and len({r["cell"] for r in report if r[k]}) == 16
-
-    return dict(
-        review_eligible=acceptable("gate") and acceptable("retained"),
-        jobs=report,
-        trajectories=trajectory(folder, rows),
-    )
+    dispatch(_run, tasks, gpus, folder, bankdir, warm_only)
+    done = "warm-done.json" if warm_only else "done.json"
+    return [(j, read(folder / "runs" / j["id"] / done)["stats"]) for j in tasks]
 
 
 def control_table(folder):
@@ -208,7 +196,12 @@ def warm_table(folder):
     cols = ["gate_status", "gate_step", "gate_min", "joint_steps", "wall_seconds"]
     writer = csv.writer(buffer)
     writer.writerow(["id", "wd", "format", "gate_bind", *cols])
-    for p in sorted(folder.glob("runs/*/done.json")):
+    for root in sorted(folder.glob("runs/*")):
+        p = root / "done.json"
+        if not p.exists():
+            p = root / "warm-done.json"
+        if not p.is_file():
+            continue
         result = read(p)["stats"]
         job = read(p.parent / "job.json")
         for fmt, rate in result["gate_rates"].items():
@@ -223,42 +216,65 @@ class WarmupFailed(RuntimeError):
 
 
 def _development(folder, a, gpus, phase):
+    from . import gates
+    from .rq2.review import trajectory
+
+    gates.validate_policy(study())
     phase("banks")
     bankdir = folder / "banks"
-    prepare(bankdir, "development", study()["seeds"]["data_seed"])
+    data = prepare(bankdir, "development", study()["seeds"]["data_seed"])
+    identity(folder / "panels.json", split(data)[1])
     phase("W")
-    rows = _run_phase(folder, bankdir, a, gpus, "W")
-    candidates = {0.1: {}, 0.3: {}}
-    for j, r in rows:
-        candidates[j["wd"]][(j["depth"], j["pe"], j["fmt"]), j["block"]] = (
-            r["gate_step"],
-            r["gate_status"],
-            r["gate_min"],
-        )
+    _run_phase(folder, bankdir, a, gpus, "W")
     warm_table(folder)
-    wd = choose_warm(candidates)
-    write(folder / "W-selection.json", dict(selected_wd=wd))
+    selection = gates.w_selection(folder, a["release"])
+    identity(folder / "W-selection.json", selection)
+    wd, tau = selection["wd"], selection["tau"]
     if wd is None:
-        raise WarmupFailed("No eligible W configuration. Stop before V.")
+        raise WarmupFailed("No common W window. Stop before V.")
     phase("V")
-    review = _review_v(folder, _run_phase(folder, bankdir, a, gpus, "V", wd))
-    write(folder / "V-review.json", review)
+    _run_phase(folder, bankdir, a, gpus, "V", wd, tau, warm_only=True)
+    _run_phase(folder, bankdir, a, gpus, "VP", wd, tau)
+    warm = gates.v_warm(folder, a["release"], wd, tau)
+    identity(folder / "V-warm.json", warm)
+    report = dict(review_eligible=False, jobs=[], trajectories={}, tau=tau)
+    if warm["approved"]:
+        rows = _run_phase(folder, bankdir, a, gpus, "V", wd, tau)
+        measures = gates.v_joint(folder, a["release"], warm)
+        checks, _ = gates._checks(measures)
+        report.update(
+            review_eligible=all(checks.values()),
+            jobs=measures,
+            trajectories=trajectory(folder, rows),
+        )
+    write(folder / "V-review.json", report)
     complete(
         folder,
         [
             warm_table(folder),
             control_table(folder),
-            folder / "W-selection.json",
-            folder / "V-review.json",
             bankdir / "manifest.json",
-            folder / "W-jobs.json",
-            folder / "V-jobs.json",
-            *sorted((folder / "runs").glob("*/done.json")),
-            *sorted((folder / "runs").glob("*/gates/*.json")),
-            *sorted((folder / "runs").glob("*/frames/*.json")),
+            *(
+                folder / name
+                for name in (
+                    "panels.json",
+                    "W-selection.json",
+                    "V-warm.json",
+                    "V-review.json",
+                    "W-jobs.json",
+                    "V-jobs.json",
+                    "VP-jobs.json",
+                )
+            ),
+            *(
+                p
+                for pattern in ("*/*done.json", "*/gates/*.json", "*/frames/*.json")
+                for p in sorted((folder / "runs").glob(pattern))
+            ),
         ],
-        review_eligible=review["review_eligible"],
+        review_eligible=report["review_eligible"],
         wd=wd,
+        tau=tau,
     )
     print("Development receipts ready.", flush=True)
 
@@ -296,11 +312,23 @@ def train(args, *, decision=None, mark=None):
             or decision != read(folder.parent / "decision.json")
         ):
             raise ValueError("Confirmation does not match the frozen W/V decision")
-        stages = ["A", "B"]
+        choice = folder.parent / "c-choice.json"
+        selection = read(choice)
+        tau = receipt["tau"]
+        if (
+            set(selection) != {"decision_sha256", "include_c"}
+            or type(selection["include_c"]) != bool
+            or selection["decision_sha256"] != a["decision_sha256"]
+            or a["choice_sha256"] != sha(choice)
+            or tau != decision["tau"]
+            or a["tau"] != tau
+        ):
+            raise ValueError("Missing or inconsistent C review")
+        stages = ["A", "B"] + (["P", "C"] if selection["include_c"] else [])
         files = []
         for phase in stages:
             mark(phase)
-            records = _run_phase(folder, bankdir, a, gpus, phase, receipt["wd"])
+            records = _run_phase(folder, bankdir, a, gpus, phase, receipt["wd"], tau)
             files += [folder / (phase + "-jobs.json")]
             files += [folder / "runs" / j["id"] / "done.json" for j, _ in records]
         write(folder / "shapes.json", read(bankdir / "shapes.json"))
@@ -308,6 +336,8 @@ def train(args, *, decision=None, mark=None):
             folder,
             files + [warm_table(folder), control_table(folder), folder / "shapes.json"],
             stages=stages,
+            tau=tau,
+            choice_sha256=a["choice_sha256"],
             wd=a["wd"],
             parent=fingerprint(receipt),
             decision_sha256=a["decision_sha256"],

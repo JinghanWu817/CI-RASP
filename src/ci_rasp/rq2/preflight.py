@@ -54,6 +54,78 @@ def _validate_metrics(values):
         raise FloatingPointError("Nonfinite statistics or zero gradient")
 
 
+def _binding_guard(device, scratch, wd):
+    """Run the same warm-up, checkpoint and unfreezing assertions on CPU and CUDA."""
+    import torch
+    from . import worker
+    from .batches import Bank, seed_for
+    from .network import Arm, head_init, initialize
+    from .persistence import Resume
+
+    views = [_fixture()]
+    bank = Bank(views, ("MD",), device, views)
+    net = Arm(_SEED, 4, "rope").to(device)
+    initial = {k: p.clone() for k, p in net.base.state_dict().items()}
+    active = torch.zeros(768, device=device, dtype=torch.bool)
+    active[:64] = active[256:320] = True
+    # Derive the expected unused embedding rows independently of Bank's masks.
+    absent = {
+        key: ~torch.isin(torch.arange(len(initial[key]), device=device), bank.x[..., i].long())
+        for i, key in enumerate(("literal.weight", "name.weight"))
+    }
+    opt, params = worker.optimizer(net, None, wd, 3e-4)
+    fused = torch.device(device).type == "cuda"
+    for step in (1, 2):
+        if any(group["fused"] != fused for group in opt.param_groups):
+            raise RuntimeError("Unexpected AdamW implementation")
+        parts = list(bank.batches(step, _SEED, True, 24))
+        if [b.y.numel() for b in parts] != [24, 24, 16]:
+            raise ValueError("Incorrect warm-up microbatch split")
+        metrics = worker.update(net, None, opt, params, parts, True, 3e-4)
+        _validate_metrics({k: v.item() for k, v in metrics.items()})
+        weight = net.base.blocks[1].qkv.weight
+        if opt.state[weight]["step"].item() != step:
+            raise RuntimeError("Incorrect optimizer cursor after accumulation or resume")
+        if not weight.grad[active].ne(0).any(1).all():
+            raise FloatingPointError("Missing active QK gradients")
+        if not weight[active].ne(initial["blocks.1.qkv.weight"][active]).any(1).all():
+            raise FloatingPointError("Active QK rows did not update")
+        for key, p in net.base.named_parameters():
+            if key.startswith("blocks.1.qkv."):
+                rows = ~active
+            elif key in absent:
+                rows = absent[key]
+            elif p.grad is None:
+                rows = slice(None)
+            else:
+                continue
+            if p.grad is not None and p.grad[rows].count_nonzero():
+                raise FloatingPointError(f"Unexpected binding gradient in {key}")
+            if not torch.equal(p[rows].view(torch.int32), initial[key][rows].view(torch.int32)):
+                raise FloatingPointError(f"Binding changed inactive rows of {key}")
+        if step == 1:
+            with TemporaryDirectory(dir=scratch) as tmp:
+                token = f"warm-{device}-{wd}"
+                Resume(Path(tmp), token).commit(
+                    1, step, model=net.base.state_dict(), optimizer=opt.state_dict()
+                )
+                state = Resume(Path(tmp), token).restore()
+            net = Arm(_SEED + 1, 4, "rope").to(device)
+            net.base.load_state_dict(state["model"], strict=True)
+            opt, params = worker.optimizer(net, None, wd, 3e-4)
+            opt.load_state_dict(state["optimizer"])
+
+    head = head_init(seed_for(_SEED, "order")).to(device)
+    opt, params = worker.optimizer(net, head, 0.1, 1.5e-4)
+    worker.update(net, head, opt, params, bank.batches(1, _SEED, False, 24), False, 1.5e-4)
+    if not weight.grad[~active].ne(0).any(1).all():
+        raise FloatingPointError("Joint training did not reach every dormant QKV row")
+    if not weight[~active].ne(initial["blocks.1.qkv.weight"][~active]).any(1).all():
+        raise FloatingPointError("Joint training did not update every dormant QKV row")
+    initialize(_SEED, 4, "rope").load_state_dict(net.base.state_dict(), strict=True)
+    return dict(wd=wd, fused=fused, checkpoint_verified=True)
+
+
 def _profile(device, depth, pe, formats, cfg, scratch):
     import torch
     from . import worker
@@ -90,6 +162,11 @@ def _profile(device, depth, pe, formats, cfg, scratch):
                 raise FloatingPointError("Expected finite FP32 parameters with gradients")
             if not p.grad.count_nonzero().item() or torch.equal(p, before):
                 raise FloatingPointError("Missing gradient or optimizer update")
+        if warm:
+            # Check the fused CUDA optimizer against the frozen 8 x 32 head layout.
+            for rows in (slice(64, 256), slice(320, None)):
+                if not torch.equal(targets[0][rows], initial[0][rows]):
+                    raise FloatingPointError("Binding changed inactive block-2 QKV rows")
         report["warm" if warm else "joint"] = values
 
     # Exercise the real resume writer, checksum reader and optimizer restoration.
@@ -136,6 +213,8 @@ def _check_device(device, scratch):
         raise RuntimeError("TF32 must be disabled")
     cfg = worker.Settings(**study()["training"])
     free, total = torch.cuda.mem_get_info(device)
+    binding_guard = [_binding_guard(device, scratch, wd) for wd in (0.1, 0.3)]
+    torch.cuda.empty_cache()
     profiles = []
     for depth, pe, formats in _PROFILES:
         try:
@@ -155,6 +234,7 @@ def _check_device(device, scratch):
         free_mib=free // _MIB,
         peak_mib=peak,
         seconds=monotonic() - start,
+        binding_guard=binding_guard,
         profiles=profiles,
     )
 

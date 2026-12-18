@@ -48,6 +48,7 @@ class Batch(NamedTuple):
     pos: torch.Tensor
     st: torch.Tensor
     y: torch.Tensor
+    unused_embeddings: tuple[torch.Tensor, ...] = ()
 
 
 def _columns(views):
@@ -110,6 +111,11 @@ class Bank:
         length = np.empty((len(formats), n), dtype=np.int64)
         pos = np.empty((len(formats), n, 40), dtype=np.int64)
         toks = np.zeros((len(formats), n, CONTEXT, 2), dtype=np.uint8)
+        # All suffixes use the same three literals and names drawn from the KB.
+        # Track vocabulary support across the whole bank, independent of batches.
+        absent_literals = np.ones(LITERALS, dtype=bool)
+        absent_names = np.ones(NAMES, dtype=bool)
+        absent_names[names] = False
         for f, fmt in enumerate(formats):
             for i, view in enumerate(views):
                 x, q, p = encode(view, fmt)
@@ -130,6 +136,11 @@ class Bank:
                 length[f, i] = len(x)
                 pos[f, i] = p
                 toks[f, i, : len(x)] = x
+                absent_literals[x[:, 0]] = False
+        self.unused_embeddings = tuple(
+            torch.as_tensor(np.flatnonzero(mask), dtype=torch.long, device=device)
+            for mask in (absent_literals, absent_names)
+        )
         self.widths = length.max(axis=1).tolist()
         self.x = torch.as_tensor(toks[:, :, : max(self.widths)].copy(), device=device).flatten(
             0, 1
@@ -164,6 +175,7 @@ class Bank:
                     self.pos[r],
                     self.st[v, c],
                     self.y[v, c],
+                    self.unused_embeddings,
                 )
         else:
             rows = plan + self.offsets

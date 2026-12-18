@@ -1,13 +1,10 @@
 """Synthetic W/V records only. No dataset, parameters or training are used."""
 
-import json
-
 import pytest
 
 from ci_rasp import gates, study
-from ci_rasp.matrix import jobs
 from ci_rasp.scoring import FORMATS, frames
-from ci_rasp.storage import fingerprint, read, sha, write
+from ci_rasp.storage import read, sha, write
 
 
 def test_coverage_and_stability_are_separate():
@@ -56,82 +53,35 @@ def test_absolute_drift_and_full_retention(fmt):
         gates._v_row(job, "PASS", frame, active, dict(sizes, fresh=321))
 
 
-def _development(dev):
-    """Create the actual jobs and receipts with synthetic scalar measurements."""
+def _development(dev, monkeypatch, **options):
+    from abc_fixtures import simulate
+
+    events = []
     release = gates.release_id()
     write(dev / "identity.json", dict(stage="development", release=release))
-    files = []
-
-    def emit(key, obj):
-        path = dev / key
-        path.parent.mkdir(exist_ok=True, parents=True)
-        path.write_text(json.dumps(obj, sort_keys=True))
-        files.append(path)
-        return sha(path)
-
-    bank = emit("banks/manifest.json", {})
-    emit("warm.csv", "")
-    emit("controls.json", {})
-    emit("W-selection.json", {"selected_wd": 0.1})
-    rows = []
-    for phase, wd in (("W", None), ("V", 0.1)):
-        tasks = list(jobs(phase, wd))
-        for job in tasks:
-            job["signature"] = fingerprint([job, bank, release])
-            raw = {}
-            name = job["id"]
-            run = f"runs/{name}/"
-            active = FORMATS if job["fmt"] == "mix" else (job["fmt"],)
-            rates = dict.fromkeys(active, 0.95)
-            summary = dict(
-                job=name,
-                joint_steps=job["joint_steps"],
-                gate_step=2000,
-                gate_status="PASS",
-                gate_min=0.95,
-                gate_rates=rates,
-            )
-            for t in (1000, 2000):
-                key = f"gates/{t:06d}.json"
-                raw[key] = emit(
-                    run + key,
-                    dict(
-                        step=t,
-                        minimum=0.95,
-                        streak=t // 1000,
-                        passed=t == 2000,
-                        formats=dict.fromkeys(active, dict(bind=0.95, views=2000)),
-                    ),
-                )
-            if phase == "V":
-                rows.append((job, summary))
-                for t in range(0, 128001, 2000) if job["fmt"] == "mix" else frames():
-                    full = t % 8000 == 0
-                    key = f"frames/{t:06d}.json"
-                    # All J values are zero. No representation advantage is required.
-                    panel = dict.fromkeys(active, dict(views=320, J=0.0))
-                    raw[key] = emit(
-                        run + key,
-                        dict(
-                            step=t,
-                            matched_full=full,
-                            dev4=panel,
-                            fresh=panel,
-                            matched=dict.fromkeys(
-                                active, dict(views=2000 if full else 160, bind=1.0)
-                            ),
-                        ),
-                    )
-            emit(run + "done.json", dict(signature=job["signature"], stats=summary, snapshots=raw))
-        emit(phase + "-jobs.json", tasks)
-    emit("V-review.json", study._review_v(dev, rows))
-    study.complete(dev, files, review_eligible=True, wd=0.1)
+    simulate(monkeypatch, events, options)
+    study._development(dev, {"release": release}, [], lambda _: None)
+    return events
 
 
-def test_verified_decision(tmp_path):
-    _development(tmp_path)
+def test_v_first_gate_stops_before_joint(tmp_path, monkeypatch):
+    events = _development(tmp_path, monkeypatch, floor=7359)
+    assert events == ["banks", "W", "V-warm", "VP"]
+    result = gates.decide(tmp_path)
+    assert not result["approved"] and result["reasons"] == ["b_floor"]
+    assert result["counts"]["b_pass"] == 15 and result["counts"]["b_cells"] == 8
+    assert not list(tmp_path.glob("runs/V0*/frames/*"))
+
+
+def test_verified_decision(tmp_path, monkeypatch):
+    _development(tmp_path, monkeypatch, parent=7199)
     result = gates.decide(tmp_path)
     assert result["approved"] and result["wd"] == 0.1 and result["reasons"] == []
+    assert result["tau"] == 3000 and result["c_parent"]["below_90"] == ["MD"]
+    diagnostics = read(tmp_path / "V-review.json")["jobs"][0]
+    assert (
+        len(diagnostics["binding"]) == 8 and diagnostics["early_binding"]["N"]["minimum"] == 0.95
+    )
     assert result["counts"]["w_pass"] == 64 and result["counts"]["stable"] == 32
     assert result["development_sha256"] == sha(tmp_path / "complete.json")
     receipt = read(tmp_path / "complete.json")

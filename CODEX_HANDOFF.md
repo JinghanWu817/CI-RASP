@@ -1,68 +1,64 @@
-# CI-RASP · Frozen RQ2 lab handoff
+# CI-RASP · W/V lab handoff
 
-**Submit one conditional RQ2 run at tag `rq2-v1.0.0`.** The controller checks the host, runs W and V, and starts the 320 formal models only if all development checks pass. It verifies the checkpoints before generating the independent test panel. Stop after the result archive. This release excludes optional ablation O and RQ3.
+**Release [rq2-v2.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v2.0.0) · development only.** Run preflight, W and V, including two mixed-parent diagnostic traces (VP). Return the review bundle to Jinghan and stop. This handoff ends before any choice about C, formal training, independent test generation or LLM evaluation.
 
-## Before submission
+## Prepare the allocation
 
-- Use a clean checkout of [JinghanWu817/CI-RASP](https://github.com/JinghanWu817/CI-RASP) on shared storage. Record `git rev-parse HEAD` and match it to the supplied commit. The launcher verifies the [frozen fingerprint](scripts/rq2.sha256). Keep this checkout unchanged throughout the run.
-- Use a Linux node with **four assigned RTX 6000 Ada 48 GB GPUs**, 16 CPU cores and 96 GiB of host RAM. Choose a new private persistent POSIX directory outside Git with at least 300 GiB available. Reserve 400 GiB if possible and check the file quota. The directory must support advisory locks, atomic renames and hard links.
-- Allow a seven-day window if the site permits. Historical RTX 2080 Ti timings suggest about 16 hours through W/V and about 5–6 days total on four cards, including planning margins. These estimates await measurements on the lab host. A failed development decision releases the allocation early.
-- Use Python 3.11+ in an isolated environment with CUDA-enabled PyTorch 2.5–2.x compatible with the driver. Install missing dependencies using `python -m pip install -e '.[test]'`. This preserves the lab PyTorch build. The host generates the data from seeds. No previous weights, datasets, model downloads or service credentials are needed.
+Use a clean checkout of the tag on a Linux host. Request four RTX 6000 Ada 48 GB GPUs on one node, 16 CPU cores and 96 GiB host RAM. Use an absolute, private, persistent work directory outside the checkout. Check the lab quota and free space. Development needs at least 48 GiB. Allow 400 GiB if the same storage will also hold a later formal run. The filesystem must support advisory locks, hard links and atomic renames.
+
+Use Python 3.11+ with NumPy 1.26–2.x, pytest 7.4–9.x and a CUDA build of PyTorch 2.5–2.x compatible with the host. Prefer an existing lab environment. If dependencies are missing, use an isolated environment. With PyTorch already installed, `python -m pip install -e '.[test]'` supplies the other packages. Activate the same environment in the batch job.
+
+From the tagged checkout, set `WORK` to the chosen directory and check the revision. No dataset download or credentials are needed.
+
+```bash
+set -euo pipefail
+umask 077
+: "${WORK:?Set WORK to a persistent absolute directory outside Git}"
+export WORK
+export PYTHON="$(command -v python)"
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'rq2-v2.0.0^{commit}')"
+test -z "$(git status --porcelain)"
+./lab doctor
+./lab plan
+test "$(./lab plan | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["release"])')" = "$(cat scripts/rq2.sha256)"
+```
 
 ## Launch once
 
-From the repository root, activate the environment and set the absolute work path for this release. Replace the example path.
+On the allocated node, use this single command.
 
 ```bash
-umask 077
-export PYTHON="$(command -v python)"
-export WORK=/absolute/path/to/private/ci-rasp-rq2-v1
-mkdir -p "$WORK"
-git status --short
-git rev-parse HEAD
+./lab rq2 --workdir "$WORK" --approve-development
 ```
 
-**Slurm.** Use site-specific account, partition, GPU type and wall time as needed. Submit one job with one task. The controller manages all four workers. If the site limits jobs to shorter windows, resume the same work directory after a scheduler timeout.
+For Slurm, submit the same command through the supplied wrapper **instead** of running it interactively. Use the lab's account, partition, time limit and GPU constraints. The wrapper requests four GPUs. Make sure the job inherits the selected environment.
 
 ```bash
-sbatch --time=7-00:00:00 --output="$WORK/rq2-%j.log" scripts/slurm.sh rq2 \
-  --workdir "$WORK" --approve-rq2
+sbatch scripts/slurm.sh rq2 --workdir "$WORK" --approve-development
 ```
 
-**Already on an allocated node.** As an alternative to Slurm submission, run the following in a persistent session with only the assigned cards visible.
+Keep the command and the release fixed. The development scope rejects a C choice or an existing formal run. It uses `$WORK/rq2-dev` so a later authorized phase can reuse its receipts. The standalone `round1` command has a separate work layout.
+
+1. **Preflight** runs the offline tests and a local configuration check, then verifies all four GPUs, including FP32, TF32 off, fused AdamW protection of unused rows, gradients, memory and checkpoint recovery. Only after these checks does the controller build the development data locally from fixed seeds.
+2. **W** compares two binding weight decays and 22 common durations across 128 warm-up jobs. If no window qualifies, review the diagnostic bundle. Keep all settings unchanged.
+3. **V** checks the W selection on fresh seeds and a disjoint panel. Two VP traces measure mixed-parent readiness. If the first gate passes, all 32 V models run 128k joint updates. The second gate checks late binding retention and curve stability. The [protocol](docs/PROTOCOL.md) gives the exact thresholds.
+4. **Review** ends this allocation unconditionally. A passing decision records eligibility only. The job cannot start A, B, P, C, O, independent scoring or RQ3 in this scope.
+
+## Inspect, recover and return
+
+Use `./lab status "$WORK"` for saved progress. Check scheduler state separately. After a technical interruption, wait for the previous allocation to end, then use the same command, work directory, release and environment. Preserve the original logs, banks and checkpoints. A failed scientific gate calls for review without changing the settings or trying a new seed.
+
+The controller prints the ZIP and its matching `.zip.sha256` path. Use the latest archive named in `$WORK/progress.json`. Check the checksum from the directory containing the ZIP.
 
 ```bash
-./lab rq2 --workdir "$WORK" --approve-rq2 >>"$WORK/rq2.log" 2>&1
+(
+  cd "$WORK"
+  archive="$("$PYTHON" -c 'import json; print(json.load(open("progress.json"))["archive"])')"
+  sha256sum -c "$archive.sha256"
+  "$PYTHON" -m zipfile -t "$archive"
+)
 ```
 
-`--approve-rq2` records permission for this exact conditional sequence. The controller writes the phase records itself. There is no manual approval file to prepare. The older `round1` command stops after development and cannot promote a run.
+Return both files privately to Jinghan through the existing lab handoff channel. Include the commit, outcome, phase, scheduler ID, W choice, V checks and any parent minimum below 90%. If the run stopped early, include the phase and reason. If no bundle exists, report the failure and private log location. Keep raw data and weights on the lab host.
 
-## What happens next
-
-| Stage | Automated checks and outputs |
-|---|---|
-| Preflight | Validate the release, workspace, CPU suite with zero skips and static plan. Exercise FP32, TF32 off, memory, gradients, optimizer updates, isolated suffixes and checkpoint recovery on every GPU with synthetic fixtures. |
-| W | Build development data on the host. Compare binding weight decay 0.1 and 0.3 across 128 jobs. A setting needs 60/64 passes and at least 3/4 per cell. If neither qualifies, stop before V. |
-| V | Run 32 two-stage development models. Require at least 30 warm-up passes and 30 retention passes, each covering all 16 cells, plus at least 28 stable J curves. Read the three counts in `decision.json`. |
-| A and B | When all gates pass, train 160 mixed and 160 separate models from scratch. Each uses up to 24k binding steps and 128k joint steps. Keep every assignment. |
-| Independent scoring | Verify every assignment and checkpoint. Only then create the 640 unseen trees, score the planned frames, evaluate final renamings and run the frozen statistical analysis. |
-
-See [protocol](docs/PROTOCOL.md), [training](docs/TRAINING.md) and [data](docs/DATA.md). The gate is independent of the directions of the observed representation effects.
-
-## Progress, recovery and return
-
-```bash
-./lab status "$WORK"
-```
-
-This shows the last saved phase, completed models and scored frames. Check scheduler state separately. After startup, report the job ID, log path, work path and initial GPU activity. For a scheduler interruption, resubmit the same command, commit, environment and paths once the previous allocation has ended. A completed run can be repackaged without training. Never replace a seed, edit a gate, change the budget or use the test panel to tune a run.
-
-The final log and `$WORK/progress.json` identify the ZIP and its adjacent checksum file. Inside `"$WORK"` verify the checksum for the printed ZIP using `sha256sum -c filename.zip.sha256` with the actual filename. Give **the ZIP and matching .zip.sha256** to the lab operator for private return to Jinghan. The launcher does not transmit anything.
-
-| Status | Action |
-|---|---|
-| `COMPLETE` | Return the aggregate report, curves and scores. The main results are in `summary/README.md` within the ZIP. |
-| `REVIEW` | W or V missed a scientific criterion. Return the diagnostic bundle and wait for Jinghan. Resubmitting cannot reopen the decision. |
-| `STOPPED` | A technical check or job failed. Preserve the directory, report the failing stage and share the diagnostic bundle if available. Report a sanitized error if setup stopped before packaging. |
-
-Keep logs, approvals, data, predictions and checkpoints in place on the lab host. No further stage is authorized.
+The historical [rq2-v1.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v1.0.0) remains available for reproducing the earlier design.

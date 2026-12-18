@@ -6,6 +6,12 @@
   "allow_test_access": true,
   "allow_inference": false,
   "formal_stages": ["A", "B"],
+  "binding_design": {
+    "version": "abc", "panel_views": 1000, "w_min_per_arm": 30, "w_min_per_cell": 3,
+    "stable_frames": 3, "min_hits": 7600, "high_hits": 7760,
+    "max_drop": 160, "high_max_drop": 240, "v_min_per_arm": 15, "v_b_floor": 7360,
+    "c_review_below": 7200, "c_seed_blocks": 6, "c_authorization": "manual"
+  },
   "promotion": {
     "w_min_pass": 60, "w_min_per_cell": 3,
     "v_min_pass": 30, "v_min_retained": 30, "v_min_per_cell": 1,
@@ -17,7 +23,7 @@
     "W": [100, 101, 102, 103],
     "V": [200, 201],
     "formal": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
-    "data_seed": 1000,
+    "data_seed": 1000, "panel_seed": 1001, "probe_seed": 1002,
     "test_seed": 2000,
     "bootstrap_seed": 3000,
     "rq3_seed": 4000

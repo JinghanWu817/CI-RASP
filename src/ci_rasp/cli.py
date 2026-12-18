@@ -51,14 +51,20 @@ def doctor(args):
 
 def plan(args):
     cfg = study()
+    roster = describe(("W", "V", "VP", "A", "B", "P", "C"))
     display(
         dict(
             release=release_id(),
             status=cfg["status"],
             switches={k: v for k, v in cfg.items() if k.startswith("allow_") or k == "frozen"},
             rq1=demo()["directions"],
-            rq2=describe(),
-            automatic_stages=cfg["formal_stages"],
+            rq2=roster,
+            automatic_stages=["W", "V-warm", "VP", "V-joint"] if cfg["frozen"] else [],
+            after_review=dict(omit=["A", "B", "score"], include=["A", "B", "P", "C", "score"]),
+            binding=cfg["binding_design"],
+            optional_c=dict(
+                parents=roster["P"]["tasks"], branches=roster["C"]["tasks"], automatic=False
+            ),
             promotion=cfg["promotion"],
             planned_counts=cfg["data"],
             rq3_settings=len(read(ROOT / "configs/rq3_matrix.json")["models"]),
@@ -72,10 +78,13 @@ def status(args):
         progress = root / "progress.json"
         data = read(progress) if progress.is_file() else {"phase": "start"}
         data["finished"] = {
-            name: len(list((root / folder / "runs").glob(name + "*/done.json")))
-            for folder, phases in [("rq2-dev", "WV"), ("rq2-main", "AB")]
+            name: len(list((root / folder / "runs").glob(name + "[0-9]*/done.json")))
+            for folder, phases in [("rq2-dev", ("W", "V", "VP")), ("rq2-main", "ABPC")]
             for name in phases
         }
+        data["finished"]["V-warm"] = len(
+            list((root / "rq2-dev/runs").glob("V[0-9]*/warm-done.json"))
+        )
         data["scored_frames"] = sum(1 for _ in (root / "rq2-score/scores").glob("*/*.digest"))
         display(data)
         return
@@ -117,6 +126,8 @@ def bundle(args):
     if stage not in allow:
         raise ValueError("Bundle supports RQ2 only")
     receipt = upstream(root, stage)
+    if stage == "development" and "tau" in receipt:
+        allow[stage].append("V-warm.json")
     records = {k: receipt["files"][k] for k in allow[stage]}
     if args.output.resolve().is_relative_to(ROOT):
         raise ValueError("Place the return archive outside the source tree")
@@ -147,13 +158,25 @@ def main(argv=None):
     subs.add_parser(
         "rq1", help="Check eight representations on a hand-authored example"
     ).set_defaults(func=lambda a: display(demo()))
-    full = subs.add_parser("rq2", help="Run frozen W/V, conditional A/B and independent scoring")
+    full = subs.add_parser(
+        "rq2", help="Run approved W/V, review C, then train and score the chosen roster"
+    )
     full.add_argument("--workdir", required=True, type=Path)
-    full.add_argument(
-        "--approve-rq2",
-        required=True,
+    scope = full.add_mutually_exclusive_group(required=True)
+    scope.add_argument(
+        "--approve-development",
         action="store_true",
-        help="Authorize the frozen RQ2 sequence on the lab allocation",
+        help="Run preflight and W/V only. Return the review bundle and stop.",
+    )
+    scope.add_argument(
+        "--approve-rq2",
+        action="store_true",
+        help="Full RQ2 allocation, subject to the recorded W/V and C decisions",
+    )
+    full.add_argument(
+        "--c-decision",
+        choices=("include", "omit"),
+        help="Record the optional C choice after the W/V review",
     )
     full.set_defaults(func=launch_rq2)
     first = subs.add_parser("round1", help="Development-only W/V without promotion")

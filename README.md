@@ -32,15 +32,9 @@ The model reads the full tree before each question. Is `v42` a subclass of `v03`
   - v11</pre></td></tr>
 </table>
 
-## Frozen RQ2 run
+## Frozen RQ2 protocol · rq2-v2.0.0
 
-Follow the [lab handoff](CODEX_HANDOFF.md) at tag `rq2-v1.0.0` on a Linux node with four RTX 6000 Ada GPUs. Use a dedicated absolute path outside Git for `WORK`. Start once within the allocation.
-
-```bash
-./lab rq2 --workdir "$WORK" --approve-rq2
-```
-
-The [frozen protocol](docs/PROTOCOL.md) fixes W selection, V acceptance, both formal matrices and independent scoring. A failed W or V decision stops the run for review. The formal test data are created only after all training receipts and checkpoints pass verification. RQ3 remains a separate proposal.
+**The current lab run ends at W/V review.** Use the [development-only handoff](CODEX_HANDOFF.md). It covers host checks, four GPU checks, development data generation and the W/V gates. Formal training and independent testing require separate authorization after review. The historical release [rq2-v1.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v1.0.0) preserves the previous protocol.
 
 ## Quick start
 
@@ -69,24 +63,26 @@ Use `PYTHON=/path/to/python` to select an interpreter. These inspection commands
 |---|---|---|
 | RQ1 | Which structural cues simplify an ancestor query? | [Reference algorithms](src/ci_rasp/rq1.py) · [28 format pairs](src/ci_rasp/directions.csv) |
 | RQ2a | Train on all eight formats together. At fixed weights, compare how often each format gets all four questions right. Repeat across depths and positional encodings. | [Model](src/ci_rasp/rq2/network.py) · [Training](src/ci_rasp/rq2/worker.py) |
-| RQ2b | Train one model per format for the same 128k joint updates as RQ2a. Compare learning curves and time to threshold. | [Matrix](src/ci_rasp/matrix.py) · [Analysis](src/ci_rasp/analysis.py) |
+| RQ2b | Train each format separately with a common binding budget τ and 128k joint updates. Compare learning curves and time to threshold. | [Matrix](src/ci_rasp/matrix.py) · [Analysis](src/ci_rasp/analysis.py) |
+| RQ2c · optional | Split one mixed warm-up into eight separate learners per seed. Compare the format ordering with RQ2b in six paired blocks. | [Paired diagnostics](src/ci_rasp/rq2/costs.py) |
 | RQ3 | Measure accuracy and inference cost on local LLMs. Test transfer to public graph benchmarks separately. | [Prompt](configs/rq3_prompt.json) · [Models](configs/rq3_matrix.json) · [Adapters](src/ci_rasp/rq3/public.py) |
 
-## Workflow
+## RQ2 workflow
+
+W selects a single binding weight decay and duration τ. V checks the selection on fresh seeds and disjoint development groups. Neither phase uses format rankings to decide whether to proceed. Even after a successful V, the lab pauses for a human decision about C before formal training.
 
 ```mermaid
 flowchart LR
-    R[CPU and GPU checks] --> W[W · binding]
-    W -->|setting qualifies| V[V · stability]
-    W -->|neither qualifies| X[Diagnostic ZIP and stop]
-    V -->|checks fail| X
-    V -->|checks pass| A[A · 160 mixed]
-    A --> B[B · 160 separate]
-    B --> C[Verify all training artifacts]
-    C --> S[Independent scoring · 640 trees]
-    S --> Z[Results ZIP and stop]
+    R[Frozen release and preflight] --> W[W · select wd and τ]
+    W -->|qualified| V[V · independent checks]
+    W -->|no window| X[Return diagnostics]
+    V -->|failed| X
+    V -->|passed| D[Stop for review and separate authorization]
+    D -->|omit| A[A and B · 320 models]
+    D -->|include| C[A and B plus 6 parents and 48 branches]
+    A --> T[Verify all training artifacts]
+    C --> T
+    T --> S[Independent scoring · 640 trees]
 ```
 
-[Study settings](configs/study.json) define integer seeds. W uses 100–103 and V uses 200–201. A and B share block seeds 0–19. Data generation, independent testing, bootstrap and RQ3 have separate seeds.
-
-See the [lab handoff](CODEX_HANDOFF.md) for scheduling, recovery and result files. [Further studies](docs/LATER_PHASES.md) require separate decisions.
+W uses seeds 100–103 and V uses 200–201. A and B share block seeds 0–19. C uses the first six. The [protocol](docs/PROTOCOL.md) describes how the controls differ and why equal training budgets need a separate audit of name binding. The [lab handoff](CODEX_HANDOFF.md) lists offline checks and the review steps. RQ3 remains a separate proposal.

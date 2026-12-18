@@ -11,6 +11,7 @@ from .banks import prepare, load_banks
 from .formats import FORMATS
 from .matrix import specs
 from .policy import child_seed, study
+from .rq2 import costs
 from .scoring import frames, learning, score, rules
 from .study import complete, dispatch, devices, start, upstream
 from .storage import atomic, read, write, exclusive, verify, sha, fingerprint
@@ -55,6 +56,14 @@ def variants(views, test_seed):
     raise ValueError("Could not draw two distinct relabelings")
 
 
+def _grid(job):
+    if job["phase"] in ("B", "C"):
+        return frames(job["joint_steps"])
+    if job["phase"] != "A":
+        raise ValueError("Only trained A, B and optional C decoders may be scored")
+    return range(0, job["joint_steps"] + 1, 16000)
+
+
 def _evaluate(queue, device, src, folder, test_seed):
     import torch
     from .rq2.batches import Bank
@@ -81,8 +90,7 @@ def _evaluate(queue, device, src, folder, test_seed):
         net = Arm(0, j["depth"], j["pe"]).to(device)
         end = j["joint_steps"]
         directory = folder / "scores" / j["id"]
-        grid = frames(end) if j["phase"] == "B" else range(0, end + 1, 16000)
-        for step in grid:
+        for step in _grid(j):
             rel = f"snapshots/{step:06d}.pt"
             expected = info["snapshots"][rel]
             target = directory / f"{step:06d}.json"
@@ -121,7 +129,7 @@ def _one(row, labels):
     return ok, correct
 
 
-def summarize(folder, tasks, views):
+def summarize(folder, tasks, views, *, training=None):
     cfg = study()
     labels = np.asarray([v.y for v in views])
     heights = np.asarray([max(v.levels) for v in views])
@@ -133,7 +141,7 @@ def summarize(folder, tasks, views):
     a = {p: np.full((*dims, 8), np.nan) for p in ("rope", "nope")}
     correct = {p: np.zeros((*dims, 4, 8), bool) for p in a}
     b = np.full((n, len(views), 8), np.nan)
-    block_report = []
+    block_report, shared = [], []
     traj = StringIO()
     writer = csv.writer(traj)
     writer.writerow(
@@ -158,7 +166,7 @@ def summarize(folder, tasks, views):
         pe = j["pe"]
         d = depths.index(j["depth"])
         cap = j["joint_steps"]
-        grid = frames(cap) if j["phase"] == "B" else range(0, cap + 1, 16000)
+        grid = _grid(j)
         curve = {}
         per_tree = []
         for t in grid:
@@ -196,28 +204,36 @@ def summarize(folder, tasks, views):
                     if j["phase"] == "A" and t == cap:
                         a[pe][block, d, :, ii] = ok
                         correct[pe][block, d, :, :, ii] = acc
-                    if j["phase"] == "B":
+                    if j["phase"] in ("B", "C"):
                         curve[t] = row["J"]
                         per_tree.append(ok.astype(float))
+        if j["phase"] == "A":
+            continue
         if j["phase"] == "B":
             matrix = np.array(per_tree)
             b[block, :, FORMATS.index(j["fmt"])] = (
                 (matrix[1:] + matrix[:-1]).T @ np.diff(grid)
             ) / (2 * cap)
-            block_report.append(
-                dict(
-                    job=j["id"],
-                    format=j["fmt"],
-                    **learning(curve, cap),
-                    threshold35=learning(curve, cap, 0.35),
-                    early=learning({t: v for t, v in curve.items() if t <= 32000}, 32000)["auc"],
-                    midpoint_64k=dict(
-                        **learning({t: curve[t] for t in frames(64000)}, 64000),
-                        J=curve[64000],
-                    ),
-                    final=curve[cap],
-                )
-            )
+        record = dict(
+            job=j["id"],
+            format=j["fmt"],
+            **learning(curve, cap),
+            threshold35=learning(curve, cap, 0.35),
+            early=learning({t: v for t, v in curve.items() if t <= 32000}, 32000)["auc"],
+            midpoint_64k=dict(
+                **learning({t: curve[t] for t in frames(64000)}, 64000),
+                J=curve[64000],
+            ),
+            final=curve[cap],
+        )
+        if training is not None:
+            costs.annotate(record, curve, j, read(training / "runs" / j["id"] / "done.json"))
+        elif j.get("tau") is not None or j["phase"] == "C":
+            raise ValueError("Fixed-budget scoring requires training records")
+        if j["phase"] == "B":
+            block_report.append(record)
+        else:
+            shared.append(record)
     if not all(np.isfinite(x).all() for x in [*a.values(), b]):
         raise ValueError("Missing seed, depth or representation")
     config = cfg["analysis"]
@@ -231,6 +247,8 @@ def summarize(folder, tasks, views):
     extra = secondary(a, correct, heights)
     extra["B1"] = score(rules(), vector(b.mean((0, 1))), "v2")[0]
     extra["B2"] = block_report
+    if training is not None:
+        extra["fixed_warmup"] = costs.report(block_report, shared, n)
     out = folder / "summary"
     atomic(out / "curves.csv", traj.getvalue())
     write(out / "primary.json", main)
@@ -254,14 +272,19 @@ def summarize(folder, tasks, views):
             "",
             f"Family {k} has intersection p = {r['intersection_p']:.6g}. Overall criterion met = {r['overall']}. All simultaneous direction bounds positive = {r['all_directions']}.",
         ]
+    if training is not None:
+        lines.extend(costs.markdown(extra["fixed_warmup"]))
     atomic(out / "README.md", "\n".join(lines) + "\n")
     return [out / name for name in ("README.md", "primary.json", "secondary.json", "curves.csv")]
 
 
-def _check_schedule(stage, grid):
+def _check_schedule(stage, grid, tau=None):
     # An earlier 64k run can have the same job IDs as a 128k run.
     fields = ("id", "warm_steps", "joint_steps")
-    expected = [tuple(j[k] for k in fields) for j in specs(stage)]
+    plan = specs(stage) if tau is None else specs(stage, tau=tau)
+    if tau is not None:
+        fields += ("tau", "phase", "block", "depth", "pe", "fmt")
+    expected = [tuple(j[k] for k in fields) for j in plan]
     if [tuple(j[k] for k in fields) for j in grid] != expected:
         raise ValueError("Training matrix or update budgets differ from the scoring plan")
 
@@ -278,26 +301,30 @@ def run(args, *, verified_digest=None):
             print("Scoring already complete")
             return
         gpus = devices(args.gpus)
-        if up["stages"] != ["A", "B"]:
+        tau = up.get("tau")
+        if up["stages"] not in (["A", "B"], ["A", "B", "P", "C"]):
             raise ValueError("Unexpected phase selection")
+        if "C" in up["stages"] and tau is None:
+            raise ValueError("C requires an audited fixed warm-up")
         jobs = []
         for stage in up["stages"]:
+            if stage == "P":
+                continue  # Binding parents have no CI training or evaluation frames.
             grid = read(src / (stage + "-jobs.json"))
-            _check_schedule(stage, grid)
+            _check_schedule(stage, grid, tau)
             jobs += grid
         test_seed = study()["seeds"]["test_seed"]
         data = prepare(folder / "banks", "score", test_seed, set(read(src / "shapes.json")))
         dispatch(_evaluate, jobs, gpus, src, folder, test_seed)
         paths = []
         for j in jobs:
-            cap = j["joint_steps"]
-            steps = frames(cap) if j["phase"] == "B" else range(0, cap + 1, 16000)
-            for t in steps:
+            for t in _grid(j):
                 path = folder / "scores" / j["id"] / f"{t:06d}.json"
                 if sha(path) != path.with_suffix(".digest").read_text():
                     raise ValueError("Incomplete independent scoring grid")
                 paths.append(path)
-        paths += summarize(folder, jobs, data["test"])
+        options = {"training": src} if tau is not None else {}
+        paths += summarize(folder, jobs, data["test"], **options)
         complete(
             folder,
             paths + [folder / "banks/manifest.json", folder / "banks/shapes.json"],
