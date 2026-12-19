@@ -1,6 +1,6 @@
 # Predictions and inference
 
-**Frozen protocol · `rq2-v4.0.0`.** One authorized allocation covers both RQ2 arms and independent scoring after verification of all training artifacts. RQ3 is a separate proposal. Study settings are in [study.json](../configs/study.json). Read the [register](../src/ci_rasp/directions.csv) as hypotheses. A dash means the rule abstains. The rows carry no measured scores.
+**Frozen protocol · `rq2-frozen`.** One authorized allocation covers both RQ2 arms and independent scoring after verification of all training artifacts. RQ3 is a separate proposal. Study settings are in [study.json](../configs/study.json). Read the [register](../src/ci_rasp/directions.csv) as hypotheses. A dash means the rule abstains. The rows carry no measured scores.
 
 ## RQ1 · Structural cues
 

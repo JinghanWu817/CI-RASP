@@ -1,6 +1,6 @@
 # RQ2 training and artifact guide
 
-**Frozen release · `rq2-v4.0.0`.** Use `./lab plan` to inspect the ten-seed assignments. The [protocol](PROTOCOL.md) defines the comparisons and the [configuration](../configs/study.json) specifies the budgets.
+**Frozen release · `rq2-frozen`.** Use `./lab plan` to inspect the ten-seed assignments. The [protocol](PROTOCOL.md) defines the comparisons and the [configuration](../configs/study.json) specifies the budgets.
 
 ## Running the approved release
 

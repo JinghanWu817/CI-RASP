@@ -1,10 +1,10 @@
-# CI-RASP · RQ2 v4.0.0 lab handoff
+# CI-RASP · RQ2 lab handoff
 
-This release covers the full ten-seed RQ2 study, including independent scoring and the aggregate results package. The earlier `rq2-v2.0.0` W/V run is complete. Use a fresh workspace for v4. Keep earlier results and checkpoints in their original workspaces. No W/V jobs, inherited development weights, C decision or LLM evaluation are needed.
+This release covers the full ten-seed RQ2 study, including independent scoring and the aggregate results package. Start in a fresh workspace. Each parent starts from random weights. Keep the development results separate. RQ3 remains disabled.
 
 ## Verify the checkout
 
-Start from a clean clone of [CI-RASP](https://github.com/JinghanWu817/CI-RASP) at tag `rq2-v4.0.0`. Compare the commit with the one in the handoff message. Keep the protocol, code, seeds, and thresholds as released.
+Start from a clean clone of [CI-RASP](https://github.com/JinghanWu817/CI-RASP) at tag `rq2-frozen`. Compare the commit with the one in the handoff message. Keep the protocol, code, seeds, and thresholds as released.
 
 Use Python 3.11 or newer with a compatible CUDA build of PyTorch (2.5 to below 3), NumPy (1.26 to below 3) and pytest (7.4 to below 10). Reuse the working lab environment or prepare an isolated one. If dependencies are missing, install a CUDA build suitable for the host first, then run `python -m pip install -e '.[test,train]'`. The launcher imports this checkout directly.
 
@@ -12,7 +12,7 @@ Use Python 3.11 or newer with a compatible CUDA build of PyTorch (2.5 to below 3
 set -euo pipefail
 export PYTHON="$(command -v python)"
 git rev-parse HEAD
-test "$(git rev-parse HEAD)" = "$(git rev-parse 'rq2-v4.0.0^{commit}')"
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'rq2-frozen^{commit}')"
 ./lab plan
 ./lab plan | "$PYTHON" -c 'import json, pathlib, sys
 plan = json.load(sys.stdin)

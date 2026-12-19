@@ -32,9 +32,9 @@ The model reads the full tree before each question. Is `v42` a subclass of `v03`
   - v11</pre></td></tr>
 </table>
 
-## RQ2 · shared name binding · rq2-v4.0.0
+## RQ2 · shared name binding
 
-**Frozen release for the full four-GPU RQ2 study.** Follow the [lab handoff](CODEX_HANDOFF.md) to run the complete study after authorization. The independent panel opens only after all training artifacts pass verification. RQ3 stays disabled. The previous frozen versions remain available at [rq2-v3.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v3.0.0), [rq2-v2.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v2.0.0) and [rq2-v1.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v1.0.0). Each version has its own handoff and workspace.
+**[Frozen RQ2 study](https://github.com/JinghanWu817/CI-RASP/tree/rq2-frozen)** · Ten paired seeds on four GPUs. Follow the [lab handoff](CODEX_HANDOFF.md) to run the complete study after authorization. The independent panel opens only after all training artifacts pass verification. RQ3 stays disabled.
 
 ## Quick start
 

@@ -1,6 +1,6 @@
 # CI-RASP 实验导航
 
-十种子正式协议已冻结为 `rq2-v4.0.0`。旧版 [rq2-v3.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v3.0.0)、[rq2-v2.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v2.0.0) 和 [rq2-v1.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v1.0.0) 可按标签单独检出，原工作目录各自保留。
+正式实验统一使用 [`rq2-frozen`](https://github.com/JinghanWu817/CI-RASP/tree/rq2-frozen) 标签。首次运行请新建工作目录，保留已有开发实验的结果。
 
 ## 研究设计
 
