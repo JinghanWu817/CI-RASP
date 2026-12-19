@@ -115,11 +115,11 @@ class TrainingChecks(unittest.TestCase):
     def test_offline_decoder(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "decoder.pt"
-            arm = network.Arm(17, 2, "rope")
+            arm = network.Arm(17, 4, "rope")
             persistence.save(
                 path,
                 dict(
-                    kind="decoder", depth=2, pe="rope", formats=["N"], model=arm.base.state_dict()
+                    kind="decoder", depth=4, pe="rope", formats=["N"], model=arm.base.state_dict()
                 ),
             )
             v = fixture()

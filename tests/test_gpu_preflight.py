@@ -140,7 +140,7 @@ def test_synthetic_multistep_profile(monkeypatch, tmp_path):
     try:
         torch.set_num_threads(1)
         report = preflight._profile(
-            "cpu", 2, "rope", ("JI",), worker.Settings(microbatch=8), tmp_path
+            "cpu", 4, "rope", ("JI",), worker.Settings(microbatch=8), tmp_path
         )
     finally:
         torch.set_num_threads(threads)
@@ -150,7 +150,7 @@ def test_synthetic_multistep_profile(monkeypatch, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_each_device_checks_ji_extremes_and_reserved_memory(monkeypatch, tmp_path):
+def test_each_device_checks_all_depths_and_reserved_memory(monkeypatch, tmp_path):
     pytest.importorskip("torch")
     from ci_rasp.rq2 import worker
 
@@ -168,19 +168,15 @@ def test_each_device_checks_ji_extremes_and_reserved_memory(monkeypatch, tmp_pat
             pe=pe,
             fmt="JI" if formats == ("JI",) else "mix",
             peak_mib=2048,
-            peak_reserved_mib=4096 if depth == 6 and formats == ("JI",) else 3072,
+            peak_reserved_mib=4096 if depth == 4 and formats == ("JI",) else 3072,
         )
 
     monkeypatch.setattr(preflight, "_profile", profile)
     with patch.dict("sys.modules", torch=torch):
         result = preflight._check_device("cuda:0", tmp_path)
         actual = {(p["depth"], p["pe"], p["fmt"]) for p in result["profiles"]}
-        assert actual >= {
-            (6, "nope", "mix"),
-            (6, "rope", "mix"),
-            (2, "rope", "JI"),
-            (4, "rope", "JI"),
-            (6, "rope", "JI"),
+        assert actual == {(d, pe, "mix") for d in (2, 3, 4, 6) for pe in ("nope", "rope")} | {
+            (4, "rope", "JI")
         }
         assert result["peak_reserved_mib"] == 4096
         torch.cuda.mem_get_info.return_value = (5 * 2**30 - 1, 45 * 2**30)

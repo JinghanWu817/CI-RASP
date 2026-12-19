@@ -284,10 +284,11 @@ def summarize(folder, tasks, views, *, training, bank_hash):
     heights = np.asarray([max(v.levels) for v in views])
     n = cfg["blocks"]["A"]
     depths = cfg["grid"]["depths"]
+    single_depth = cfg["grid"]["single_depth"]
     dims = (n, len(depths), len(views))
     a = {p: np.full((*dims, 8), np.nan) for p in ("rope", "nope")}
     correct = {p: np.zeros((*dims, 4, 8), bool) for p in a}
-    b = np.full((*dims, 8), np.nan)
+    b = np.full((n, len(views), len(FORMATS)), np.nan)
     mixed, single = [], []
     starts = {}
     traj = StringIO()
@@ -324,8 +325,8 @@ def summarize(folder, tasks, views, *, training, bank_hash):
         per_tree = []
         for t, f, ok, acc in _observations(folder, j, done, bank_hash, labels, writer):
             ii = FORMATS.index(f)
-            if t == 0 and pe == "rope":
-                key = block, d, f
+            if t == 0 and pe == "rope" and j["depth"] == single_depth:
+                key = block, f
                 if j["phase"] == "A":
                     starts[key] = acc
                 elif not np.array_equal(starts[key], acc):
@@ -341,7 +342,7 @@ def summarize(folder, tasks, views, *, training, bank_hash):
             mixed.append(dict(record, J=vector(a[pe][block, d].mean(0))))
         else:
             matrix = np.array(per_tree)
-            b[block, d, :, FORMATS.index(j["fmt"])] = (
+            b[block, :, FORMATS.index(j["fmt"])] = (
                 (matrix[1:] + matrix[:-1]).T @ np.diff(_grid(j))
             ) / (2 * cap)
             single.append(dict(record, **costs.learning_record(curve)))
@@ -350,15 +351,14 @@ def summarize(folder, tasks, views, *, training, bank_hash):
     config = cfg["analysis"]
     seed = cfg["seeds"]["bootstrap_seed"]
     draws = config["bootstrap_draws"]
-    b4 = b[:, depths.index(4)]
     main = primary(
-        {"R01": a["nope"].mean(1), "R02": a["rope"].mean(1), "R03": b4},
+        {"R01": a["nope"].mean(1), "R02": a["rope"].mean(1), "R03": b},
         heights,
         seed,
         draws,
         config["alpha"],
     )
-    main["R03-shared"] = dict(main.pop("R03"), depth=4, metric="joint_auc")
+    main["R03-shared"] = dict(main.pop("R03"), depth=single_depth, metric="joint_auc")
     main["counts"] = _counts(tasks, views)
     main["counts"]["A"] = len(mixed)
     main["counts"]["B"] = len(single)
@@ -368,7 +368,7 @@ def summarize(folder, tasks, views, *, training, bank_hash):
     main["bootstrap"] = dict(seed=seed, draws=draws)
     extra = secondary(a, correct, heights)
     extra["B_depth"], extra["depth_contrasts"] = depth_summary(a, b, heights, seed, draws)
-    extra["B1"] = score(rules(), vector(b4.mean((0, 1))), "v2")[0]
+    extra["B1"] = score(rules(), vector(b.mean((0, 1))), "v2")[0]
     extra["A_by_job"] = mixed
     extra["B2"] = single
     extra["fixed_warmup"] = costs.report(mixed, single, n)
@@ -414,17 +414,18 @@ def _markdown(main, extra):
         )
     lines += [
         "",
-        "## Single-format normalized area by depth (descriptive)",
+        "## Single-format normalized area (4-layer RoPE)",
         "",
         "| Depth | Decoder parameters | " + " | ".join(FORMATS) + " |",
         "|---|---:|" + "---:|" * len(FORMATS),
     ]
-    for d, v in extra["B_depth"].items():
-        size = f"{main['decoder_parameters'][d]:,}" if d in main["decoder_parameters"] else "—"
-        label = "Equal mean" if d == "equal_depth" else d
-        lines.append(
-            f"| {label} | {size} | " + " | ".join(f"{v['formats'][f]:.4f}" for f in FORMATS) + " |"
-        )
+    d = str(main["R03-shared"]["depth"])
+    values = extra["B_depth"][d]["formats"]
+    lines.append(
+        f"| {d} | {main['decoder_parameters'][d]:,} | "
+        + " | ".join(f"{values[f]:.4f}" for f in FORMATS)
+        + " |"
+    )
     lines.extend(costs.markdown(extra["fixed_warmup"]))
     return "\n".join(lines) + "\n"
 

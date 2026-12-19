@@ -184,13 +184,15 @@ def secondary(j, correct, heights):
 
 
 def depth_summary(a, b, heights, seed, draws):
-    """Paired descriptive intervals. Keep the same block and height draws as primary()."""
+    """Paired intervals for mixed depth contrasts and the single 4-layer RoPE arm."""
     depths = (2, 3, 4, 6)
-    sources = {"rope": a["rope"], "nope": a["nope"], "B_auc": b}
+    sources = ("rope", "nope")
+    if b.ndim != 3 or b.shape != a["rope"][:, depths.index(4)].shape:
+        raise ValueError("Expected one paired 4-layer B panel per seed")
     # Draw all depths jointly so a change in a contrast includes its covariance.
     keys = [(key, i) for key in sources for i in range(len(depths))]
-    obs = [sources[key][:, i] for key, i in keys]
-    samples = paired_draws(obs, heights, seed, draws)
+    obs = [a[key][:, i] for key, i in keys]
+    *samples, b_sample = paired_draws([*obs, b], heights, seed, draws)
     tables = {
         k: np.concatenate((x.mean((0, 1))[None], boot))
         for k, x, boot in zip(keys, obs, samples, strict=True)
@@ -202,23 +204,17 @@ def depth_summary(a, b, heights, seed, draws):
 
     register = rules()
     _, proj = _contrast(register, "RoPE")
-    b_rows = {}
-    for i, d in enumerate((*depths, "equal_depth")):
-        if d == "equal_depth":
-            v = np.mean([tables["B_auc", k] for k in range(4)], axis=0)
-            by_seed = b.mean((1, 2))
-        else:
-            v = tables["B_auc", i]
-            by_seed = b[:, i].mean(1)
-        point, margins = score(register, vector(v[0]), "RoPE")
-        differences = v @ proj
-        b_rows[str(d)] = dict(
-            formats=vector(v[0]),
-            point=point,
-            by_block=[vector(row) for row in by_seed],
-            intervals={f: interval(v[:, k]) for k, f in enumerate(FORMATS)},
-            directions={pair: interval(differences[:, k]) for k, pair in enumerate(margins)},
-        )
+    by_seed = b.mean(1)
+    areas = np.concatenate((by_seed.mean(0)[None], b_sample))
+    point, margins = score(register, vector(areas[0]), "RoPE")
+    differences = areas @ proj
+    b_row = dict(
+        formats=vector(areas[0]),
+        point=point,
+        by_block=[vector(row) for row in by_seed],
+        intervals={f: interval(areas[:, k]) for k, f in enumerate(FORMATS)},
+        directions={pair: interval(differences[:, k]) for k, pair in enumerate(margins)},
+    )
     contrasts = {}
     changes = {}
     for key in sources:
@@ -247,4 +243,4 @@ def depth_summary(a, b, heights, seed, draws):
             },
         )
     contrasts["N_H_6_minus_4_rope_minus_nope"] = interval(changes["rope"] - changes["nope"])
-    return b_rows, contrasts
+    return {"4": b_row}, contrasts

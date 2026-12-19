@@ -3,6 +3,7 @@
 from math import isfinite
 from statistics import mean
 
+from ..policy import study
 from ..scoring import FORMATS, frames, learning, rules, score
 
 WARM, JOINT, BATCH = 24000, 128000, 64
@@ -218,25 +219,34 @@ def _subset(rows, rule):
 
 def report(a_rows, b_rows, blocks):
     """Charge each mixed parent once across both arms, even when a diagnostic fails."""
+    grid = study()["grid"]
+    single_depth = grid["single_depth"]
+    if len(a_rows) != len(grid["depths"]) * len(grid["position"]) * blocks:
+        raise ValueError("Incomplete mixed study")
+    if any(r["depth"] != single_depth or r["pe"] != "rope" for r in b_rows):
+        raise ValueError("Single-format branches require the four-layer RoPE parent")
+    b = _groups(b_rows, blocks, FORMATS)
     register = rules()
     parents = {}
     by_depth = {}
-    for depth in (2, 3, 4, 6):
+    for depth in grid["depths"]:
         a = [r for r in a_rows if r["depth"] == depth]
-        b = _groups([r for r in b_rows if r["depth"] == depth], blocks, FORMATS)
         sensitivity = {}
         for pe, rule in (("rope", "RoPE"), ("nope", "NoPE")):
             mix = _groups([r for r in a if r["pe"] == pe], blocks, ("mix",))
             rows = [g["mix"] for g in mix]
             sensitivity[pe] = _subset([(r["stable_parent"], r["J"]) for r in rows], rule)
+            shared = depth == single_depth and pe == "rope"
             for r in rows:
                 pid = r["parent_id"]
                 if pid in parents:
                     raise ValueError("Duplicate mixed parent")
-                siblings = list(b[r["block"]].values()) if pe == "rope" else []
+                siblings = b[r["block"]].values() if shared else ()
                 prefix = {k: r["warm_" + k] for k in ("examples", "tokens", "padding", "seconds")}
                 if any(
-                    s["parent_id"] != pid or any(s["warm_" + k] != v for k, v in prefix.items())
+                    s["parent_id"] != pid
+                    or s["stable_parent"] != r["stable_parent"]
+                    or any(s["warm_" + k] != v for k, v in prefix.items())
                     for s in siblings
                 ):
                     raise ValueError("Inconsistent shared parent costs")
@@ -248,24 +258,20 @@ def report(a_rows, b_rows, blocks):
                     gate_min=low,
                     below_90=low < 0.90,
                 )
-        budget = {}
-        for metric in ("auc", "J"):
-            v = {f: mean(g[f]["fixed_budget"][metric] for g in b) for f in FORMATS}
-            point, margins = score(register, v, "RoPE")
-            budget[metric] = dict(formats=v, point=point, margins=margins)
-        stable_b = [
-            (all(r["stable_parent"] for r in g.values()), {f: g[f]["auc"] for f in FORMATS})
-            for g in b
-        ]
-        by_depth[str(depth)] = dict(
-            B=_audit(b),
-            common_pass_B=_subset(stable_b, "RoPE"),
-            common_pass_A=sensitivity,
-            budget_128k=budget,
-        )
+        by_depth[str(depth)] = dict(common_pass_A=sensitivity)
+
+    budget = {}
+    for metric in ("auc", "J"):
+        v = {f: mean(g[f]["fixed_budget"][metric] for g in b) for f in FORMATS}
+        point, margins = score(register, v, "RoPE")
+        budget[metric] = dict(formats=v, point=point, margins=margins)
+    stable_b = [
+        (all(r["stable_parent"] for r in g.values()), {f: g[f]["auc"] for f in FORMATS}) for g in b
+    ]
+    by_depth[str(single_depth)].update(
+        B=_audit(b), common_pass_B=_subset(stable_b, "RoPE"), budget_128k=budget
+    )
     rows = a_rows + b_rows
-    if len(a_rows) != 8 * blocks or len(b_rows) != 32 * blocks:
-        raise ValueError("Incomplete shared study")
     # Match both positional encodings and all four depths for the A sensitivity check.
     paired = [[r for r in a_rows if r["block"] == i] for i in range(blocks)]
     common_a = {}
@@ -291,6 +297,9 @@ def report(a_rows, b_rows, blocks):
 
 
 def markdown(result):
+    def stable(group):
+        return f"{group['n']}/{group['assigned']}"
+
     totals = result["costs"]
     return [
         "",
@@ -301,17 +310,27 @@ def markdown(result):
         f"{totals['physical']['examples']:,} training examples. Repeating the prefix for every "
         f"path gives {totals['logical']['examples']:,} logical exposures.",
         "",
-        "B2 counts questions through the second consecutive frame at or above 50% J "
+        "| RQ2a depth | Stable RoPE parents | Stable NoPE parents |",
+        "|---:|---:|---:|",
+        *[
+            f"| {d} | {stable(row['common_pass_A']['rope'])} "
+            f"| {stable(row['common_pass_A']['nope'])} |"
+            for d, row in result["by_depth"].items()
+        ],
+        "",
+        "RQ2b uses only four-layer RoPE parents. B2 counts questions through the second "
+        "consecutive frame at or above 50% J "
         "(35% sensitivity). Censored runs keep the full budget. The 128k total-budget "
         "check uses the observed 104k joint frame. Stable-parent subsets are descriptive.",
         "",
         "| Depth | Stable RoPE parents | 50% censored | 35% censored | 104k AUC hits |",
         "|---:|---:|---:|---:|---:|",
         *[
-            f"| {d} | {v['common_pass_B']['n']}/{v['common_pass_B']['assigned']} "
+            f"| {d} | {stable(v['common_pass_B'])} "
             f"| {sum(r['censor50'] for r in v['B'].values())} "
             f"| {sum(r['censor35'] for r in v['B'].values())} "
             f"| {v['budget_128k']['auc']['point']['hits']}/20 |"
             for d, v in result["by_depth"].items()
+            if "B" in v
         ],
     ]

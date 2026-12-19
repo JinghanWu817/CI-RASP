@@ -18,7 +18,7 @@ def test_example_and_symbolic_design():
     d = demo()
     assert d["example_queries_checked"] == 240
     assert d["directions"] == dict(RoPE=20, NoPE=23, v2=21)
-    assert [v["tasks"] for v in matrix.describe().values()] == [48, 48, 192]
+    assert [v["tasks"] for v in matrix.describe().values()] == [80, 80, 80]
     assert len(scoring.frames()) == 68
     assert scoring.frames()[-1] == policy.study()["single_steps"] == 128000
     assert scoring.frames()[:36] == scoring.frames(64000)
@@ -26,10 +26,10 @@ def test_example_and_symbolic_design():
 
 def test_128k_queues_and_scoring_schedule():
     tasks = [j for stage in matrix.STAGES for j in matrix.jobs(stage)]
-    assert len(tasks) == len({j["id"] for j in tasks}) == 288
-    assert sum(j["warm_steps"] for j in tasks) == 1152000
-    assert sum(j["joint_steps"] for j in tasks) == 30720000
-    assert sum(len(evaluation._grid(j)) for j in tasks if j["phase"] != "P") == 13488
+    assert len(tasks) == len({j["id"] for j in tasks}) == 240
+    assert sum(j["warm_steps"] for j in tasks) == 1920000
+    assert sum(j["joint_steps"] for j in tasks) == 20480000
+    assert sum(len(evaluation._grid(j)) for j in tasks if j["phase"] != "P") == 6160
     assert all(j["tau"] == 24000 and j["wd"] == 0.3 for j in tasks)
     assert all(
         j["mode"] == "fork" and not j["warm_steps"] and j["joint_steps"] == 128000
@@ -42,15 +42,25 @@ def test_128k_queues_and_scoring_schedule():
 def test_block_seeds_are_paired_across_conditions():
     from collections import Counter
 
-    assert policy.study()["seeds"]["formal"] == list(range(6))
+    assert policy.study()["seeds"]["formal"] == list(range(10))
     parents = {matrix.parent_key(p): (p, fingerprint(p)) for p in matrix.jobs("P")}
-    assert len(parents) == 48
+    assert len(parents) == 80
     a, b = [matrix.assigned(s, "hash", "release", parents) for s in ("A", "B")]
     assert all(j["seed"] == j["block"] and j["pe"] == "rope" for j in b)
-    assert len(evaluation._ordered(a + b)) == 240
+    assert len(evaluation._ordered(a + b)) == 160
     n = Counter(j["parent_id"] for j in a + b)
-    assert Counter(n.values()) == {9: 24, 1: 24}
-    assert {j["depth"] for j in b} == {2, 3, 4, 6}
+    assert Counter(n.values()) == {9: 10, 1: 70}
+    for seed in range(10):
+        assert {(j["depth"], j["pe"]) for j in a if j["seed"] == seed} == {
+            (d, pe) for d in (2, 3, 4, 6) for pe in ("rope", "nope")
+        }
+        p, digest = parents[seed, 4, "rope"]
+        singles = [j for j in b if j["seed"] == seed]
+        assert {j["fmt"] for j in singles} == set(scoring.FORMATS)
+        assert all(
+            j["depth"] == 4 and j["parent_id"] == p["id"] and j["parent_sha256"] == digest
+            for j in singles
+        )
     b[-1]["joint_steps"] = 64000
     with pytest.raises(ValueError):
         evaluation._ordered(a + b)
@@ -62,7 +72,8 @@ def test_seed_validation(tmp_path, monkeypatch):
     monkeypatch.setattr(policy, "CONFIG", path)
     for change in (
         {"test_seed": cfg["seeds"]["data_seed"]},
-        {"formal": [0] * 6},
+        {"formal": [0] * 10},
+        {"formal": list(range(6))},
         {"formal": [0, 1]},
         {"bootstrap_seed": True},
         {"rq3_seed": "4000"},
@@ -70,6 +81,25 @@ def test_seed_validation(tmp_path, monkeypatch):
         write(path, dict(cfg, seeds={**cfg["seeds"], **change}))
         with pytest.raises(ValueError):
             policy.study()
+
+
+def test_plan_matches_scoring_manifest(capsys):
+    main(["plan"])
+    result = json.loads(capsys.readouterr().out)
+    assert result["formal_seeds"] == list(range(10))
+    assert result["depths"] == {"P": [2, 3, 4, 6], "A": [2, 3, 4, 6], "B": [4]}
+    assert result["snapshots"] == 6160
+    assert {s: x["tasks"] for s, x in result["rq2"].items()} == matrix.COUNTS
+
+
+def test_single_depth_is_fixed(tmp_path, monkeypatch):
+    cfg = policy.study()
+    cfg["grid"]["single_depth"] = 6
+    path = tmp_path / "study.json"
+    write(path, cfg)
+    monkeypatch.setattr(policy, "CONFIG", path)
+    with pytest.raises(ValueError, match="shared-prefix"):
+        list(matrix.jobs("B"))
 
 
 def test_directions_undecided_and_sign():
@@ -86,9 +116,11 @@ def test_directions_undecided_and_sign():
         scoring.validate_rules(r)
 
 
-def test_six_block_threshold():
-    assert scoring.paired_sign_p([1] * 6) == 1 / 64
-    assert scoring.paired_sign_p([1] * 5 + [0]) == 7 / 64
+def test_ten_block_threshold():
+    alpha = policy.study()["analysis"]["alpha"]
+    assert scoring.paired_sign_p([1] * 10) == 1 / 1024
+    assert scoring.paired_sign_p([1] * 9 + [0]) == 11 / 1024 < alpha
+    assert scoring.paired_sign_p([1] * 8 + [-1, 0]) == 56 / 1024 > alpha
 
 
 def test_right_censor_and_stability():

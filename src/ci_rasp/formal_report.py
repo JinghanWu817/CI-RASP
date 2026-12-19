@@ -171,7 +171,8 @@ def package_formal(root, *, status, phase, reason=None):
         "",
         f"Phase {phase}",
         "",
-        f"{counts['P']}/48 mixed prefixes, {counts['A']}/48 mixed and {counts['B']}/192 single-format models.",
+        f"{counts['P']}/{COUNTS['P']} mixed prefixes, {counts['A']}/{COUNTS['A']} mixed "
+        f"and {counts['B']}/{COUNTS['B']} single-format models.",
     ]
     if reason:
         lines += ["", reason]

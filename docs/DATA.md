@@ -1,6 +1,6 @@
 # Synthetic concept inclusion data
 
-This repository regenerates the synthetic banks locally. It needs no past run, weights or archive. The six-seed release retains the RQ2 bank sizes. The RQ3 counts remain provisional. Both are listed in [study.json](../configs/study.json). Dry runs use small synthetic fixtures only. Use the repository's guarded entry point for actual data creation. The pure functions in [data](../src/ci_rasp/data/) do no I/O and assume that their caller handles permissions.
+This repository regenerates the synthetic banks locally. It needs no past run, weights or archive. The ten-seed release retains the RQ2 bank sizes. The RQ3 counts remain provisional. Both are listed in [study.json](../configs/study.json). Dry runs use small synthetic fixtures only. Use the repository's guarded entry point for actual data creation. The pure functions in [data](../src/ci_rasp/data/) do no I/O and assume that their caller handles permissions.
 
 ## Task and serialization
 

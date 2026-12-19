@@ -1,6 +1,6 @@
 # RQ2 training and artifact guide
 
-**Frozen release · `rq2-v3.0.0`.** Use `./lab plan` to inspect the six-seed assignments. The [protocol](PROTOCOL.md) defines the comparisons and the [configuration](../configs/study.json) specifies the budgets.
+**Frozen release · `rq2-v4.0.0`.** Use `./lab plan` to inspect the ten-seed assignments. The [protocol](PROTOCOL.md) defines the comparisons and the [configuration](../configs/study.json) specifies the budgets.
 
 ## Running the approved release
 
@@ -10,21 +10,21 @@ Use the following command once the full RQ2 study is authorized on the lab serve
 ./lab rq2 --workdir "$WORK" --approve-rq2
 ```
 
-The command covers the entire study, including independent scoring. It verifies the release and storage, runs offline and synthetic GPU checks, prepares training and development data, and trains all 48 P parents. Once the parent checkpoints have been verified, four workers draw the 48 A and 192 B jobs from a common queue. Each GPU trains one model at a time. A worker failure stops the other workers. The controller audits all training artifacts before generating the independent panel, scoring the snapshots and preparing the aggregate archive. No model is removed for poor binding or a weak learning curve.
+The command covers the entire study, including independent scoring. It verifies the release and storage, runs offline and synthetic GPU checks, prepares training and development data, and trains all 80 P parents. Once the parent checkpoints have been verified, four workers draw the 80 A and 80 B jobs from a common queue. Each GPU trains one model at a time. A worker failure stops the other workers. The controller audits all training artifacts before generating the independent panel, scoring the snapshots and preparing the aggregate archive. No model is removed for poor binding or a weak learning curve.
 
 ### Allocation and preflight
 
 - Use one Linux node with four **RTX 6000 Ada 48 GB** cards or four **RTX A6000 48 GB** cards. Request 16 CPU cores and 96 GiB of host memory. Reserve at least 320 GiB of free persistent storage for a fresh run and check the user quota. Plan for 100,000 files and directories. The controller tests locking, hard links and atomic replacement in the actual work directory before GPU preflight.
 - Use Python 3.11 or newer, NumPy 1.26 to below 3, pytest 7.4 to below 10 and a CUDA build of PyTorch 2.5 to below 3. The offline suite must pass with no skipped tests. The controller records the Python, NumPy, PyTorch, CUDA build and NVIDIA driver versions, GPU model and compute capability in `environment.json`.
 - The [GPU check](../src/ci_rasp/rq2/preflight.py) verifies distinct physical devices, matching model and compute capability, and 44–48 GiB of reported memory per card. The lower bound allows for ECC and driver reservations on a 48 GB card. A mixed allocation or a Quadro RTX 6000 fails preflight. Device UUIDs are used only for the uniqueness check.
-- Each card runs synthetic profiles for six-layer mixed RoPE and NoPE plus two-, four- and six-layer RoPE on JI. Each profile performs three binding and three joint updates. The timings cover the full three steps in each stage, including optimizer initialization on the first update. The checks cover FP32, disabled TF32, gradients, fused AdamW row protection, optimizer recovery and agreement between packed and independent predictions on an 874-slot JI example.
+- Each card runs nine synthetic profiles. Eight cover mixed RoPE and NoPE models at depths 2, 3, 4 and 6. The ninth checks four-layer RoPE on JI, the longest single format. Each profile performs three binding and three joint updates. The timings cover the full three steps in each stage, including optimizer initialization on the first update. The checks cover FP32, disabled TF32, gradients, fused AdamW row protection, optimizer recovery and agreement between packed and independent predictions on an 874-slot JI example.
 - The memory check compares initially free memory with the larger of peak allocated and peak reserved memory. At least 1 GiB must remain for the larger study banks. These short synthetic profiles measure neither full-run throughput nor the full memory demand of the study banks.
 
 ## One parent per seed, depth and positional encoding
 
-Each seed from 0 through 5 initializes four depths with RoPE and NoPE. At every depth, the RoPE parent supplies nine branches and the NoPE parent supplies one. For example, `P01-L4-rope-mix` is the parent for seed 0 at depth 4. Both `A01-L4-rope-mix` and `B01-L4-rope-JI` inherit its final binding checkpoint. The numeric part of the job ID is the one-based block index.
+Each seed from 0 through 9 initializes four depths with RoPE and NoPE. All 80 parents supply one mixed branch each. Only the ten four-layer RoPE parents also supply eight single-format branches each. For example, `P01-L4-rope-mix` is the parent for seed 0 at depth 4. Both `A01-L4-rope-mix` and `B01-L4-rope-JI` inherit its final binding checkpoint. The numeric part of the job ID is the one-based block index.
 
-The [branch loader](../src/ci_rasp/rq2/fork.py) verifies the assigned parent, SHA-256 digest, checkpoint metadata, seed, depth, encoding and per-format binding record. Each child keeps a byte-identical local copy of the parent's `stage1.pt` and checksum file. It starts with a new optimizer and a separately initialized order head. At joint step zero the RoPE A model and all eight B branches must produce the same prediction sequence for each rendering of `fresh`.
+The [branch loader](../src/ci_rasp/rq2/fork.py) verifies the assigned parent, SHA-256 digest, checkpoint metadata, seed, depth, encoding and per-format binding record. Each child keeps a byte-identical local copy of the parent's `stage1.pt` and checksum file. It starts with a new optimizer and a separately initialized order head. At joint step zero the four-layer RoPE A model and all eight B branches must produce the same prediction sequence for each rendering of `fresh`.
 
 ### Decoder and objectives
 
@@ -57,7 +57,7 @@ The block seed initializes the decoder. NumPy SeedSequence supplies separate str
 | A after branching | 8,192,000 | 1,024,000 |
 | B after branching | 8,192,000 | 8,192,000 in the assigned format |
 
-Each path includes 9,728,000 presentations. Counting the shared prefix in each of 240 paths gives 2,334,720,000 logical exposures. Counting the actual work of 48 parents and 240 joint models gives **2,039,808,000 presentations**. Count each parent once when adding device time. The sum of worker times differs from elapsed wall time because four workers run in parallel.
+Each path includes 9,728,000 presentations. Counting the shared prefix in each of 160 paths gives 1,556,480,000 logical exposures. Counting the actual work of 80 parents and 160 joint models gives **1,433,600,000 presentations**. Count each parent once when adding device time. The sum of worker times differs from elapsed wall time because four workers run in parallel.
 
 ## Development measurements
 
@@ -95,7 +95,7 @@ Keep each checkpoint with its sibling `.sha256.json`. Every 1,000 updates and at
 
 The next batch and learning rate follow from the committed cursor. Uncommitted steps may reappear in the append-only log. Use per-step JSON files for analysis. In the training log, `stage_examples`, `stage_tokens` and `stage_padding` accumulate within each stage. Token counts repeat the full tree for each question, even when the forward pass shares its prefix.
 
-The [training summaries](../src/ci_rasp/rq2/diagnostics.py) in `rq2-main` include resource use in `jobs.csv`, parent diagnostics in `warm.csv` and `gates.csv`, development measurements in `curves.csv`, late-window changes in `stability.csv` and matched controls in `controls.json`. For each format and the A mean, `stability.csv` includes the two late windows, their difference and a least-squares slope of fresh J per 1k updates over 96k–128k. Read flat curves alongside their absolute levels. The `cross_fresh` rows in `curves.csv` give the full training-by-evaluation tables. For each selected pair of formats, `cross_fresh.csv` reports the four corresponding scores, the average training-format difference, the average evaluation-format difference and their interaction.
+The [training summaries](../src/ci_rasp/rq2/diagnostics.py) in `rq2-main` include resource use in `jobs.csv`, parent diagnostics in `warm.csv` and `gates.csv`, development measurements in `curves.csv`, late-window changes in `stability.csv` and matched controls in `controls.json`. For each format and the A mean, `stability.csv` includes the two late windows, their difference and a least-squares slope of fresh J per 1k updates over 96k–128k. Read flat curves alongside their absolute levels. The `cross_fresh` rows in `curves.csv` give the four-layer RoPE training-by-evaluation tables. For each selected pair of formats, `cross_fresh.csv` reports the four corresponding scores, the average training-format difference, the average evaluation-format difference and their interaction.
 
 In `controls.json`, `training_only` contains two in-sample checks from the last update. For matched views, compare the existing 1,000-view training probe with all 2,000 development views on J8, accuracy and binding. For the directional supplement, report correct answers in both orientations and the two individual rates, separately for root and non-root pairs. These are examples used during training. They do not estimate generalization to new root queries.
 

@@ -9,7 +9,7 @@ import shutil
 import sys
 import zipfile
 
-from .matrix import describe
+from .matrix import STAGES, describe, specs
 from .policy import ROOT, release_id, study
 from .rq1 import demo
 from .storage import read, sha
@@ -50,6 +50,8 @@ def doctor(args):
 
 
 def plan(args):
+    from .seal import checkpoints
+
     cfg = study()
     roster = describe()
     display(
@@ -59,6 +61,8 @@ def plan(args):
             switches={k: v for k, v in cfg.items() if k.startswith("allow_") or k == "frozen"},
             rq1=demo()["directions"],
             rq2=roster,
+            formal_seeds=cfg["seeds"]["formal"],
+            depths={s: sorted({j["depth"] for j in specs(s)}) for s in STAGES},
             automatic_stages=[
                 "offline",
                 "gpu",
@@ -71,7 +75,7 @@ def plan(args):
             ],
             hardware=["4 x RTX 6000 Ada 48 GB", "4 x RTX A6000 48 GB"],
             binding=cfg["binding_design"],
-            snapshots=roster["A"]["tasks"] * 9 + roster["B"]["tasks"] * 68,
+            snapshots=sum(len(checkpoints(j)) for s in ("A", "B") for j in specs(s)),
             planned_counts=cfg["data"],
             rq3_settings=len(read(ROOT / "configs/rq3_matrix.json")["models"]),
         )

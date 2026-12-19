@@ -1,4 +1,4 @@
-"""Six paired blocks. Each RoPE parent feeds one mixed and eight single readers."""
+"""Ten paired seeds. Only four-layer RoPE parents also feed single-format readers."""
 
 from itertools import product
 from .formats import FORMATS
@@ -6,7 +6,7 @@ from .policy import study
 from .storage import fingerprint
 
 STAGES = ("P", "A", "B")
-COUNTS = {"P": 48, "A": 48, "B": 192}
+COUNTS = {"P": 80, "A": 80, "B": 80}
 
 
 def cells(phase):
@@ -14,7 +14,7 @@ def cells(phase):
     if phase in ("P", "A"):
         yield from product(grid["depths"], grid["position"], ["mix"])
     elif phase == "B":
-        yield from product(grid["depths"], ["rope"], FORMATS)
+        yield from product([grid["single_depth"]], ["rope"], FORMATS)
     else:
         raise ValueError("Unknown shared study phase")
 

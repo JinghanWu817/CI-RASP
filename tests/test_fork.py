@@ -10,7 +10,7 @@ HAS_TORCH = importlib.util.find_spec("torch") is not None
 if HAS_TORCH:
     import torch
     from ci_rasp.formats import FORMATS
-    from ci_rasp.rq2.fork import restore_parent
+    from ci_rasp.rq2.fork import restore_parent, validate_assignment
     from ci_rasp.rq2.persistence import Resume, save, write_json
 
 
@@ -91,18 +91,18 @@ class SharedParentChecks(unittest.TestCase):
         for depth in (2, 3, 4, 6):
             for pe in ("rope", "nope"):
                 with self.subTest(depth=depth, pe=pe):
-                    suffix = f"06-L{depth}-{pe}-mix"
+                    suffix = f"10-L{depth}-{pe}-mix"
                     parent = self.root / ("P" + suffix) / "stage1.pt"
                     child = self.root / ("A" + suffix) / "stage1.pt"
-                    source = dict(self.parent, seed=5, depth=depth, pe=pe, job_id="P" + suffix)
+                    source = dict(self.parent, seed=9, depth=depth, pe=pe, job_id="P" + suffix)
                     write_json(
                         parent.parent / "worker.json",
                         dict(id="P" + suffix, identity=source["identity"]),
                     )
                     job = dict(
                         self.job,
-                        block=5,
-                        seed=5,
+                        block=9,
+                        seed=9,
                         depth=depth,
                         pe=pe,
                         fmt="mix",
@@ -113,6 +113,21 @@ class SharedParentChecks(unittest.TestCase):
                     )
                     gate, _, _ = restore_parent(self.net, job, child, None)
                     self.assertEqual(gate, source["gate"])
+
+    def test_single_reader_rejects_other_correctly_paired_parents(self):
+        for depth in (2, 3, 4, 6):
+            for pe in ("rope", "nope"):
+                if (depth, pe) == (4, "rope"):
+                    continue
+                job = dict(
+                    self.job,
+                    depth=depth,
+                    pe=pe,
+                    id=f"B01-L{depth}-{pe}-N",
+                    parent_id=f"P01-L{depth}-{pe}-mix",
+                )
+                with self.subTest(depth=depth, pe=pe), self.assertRaises(ValueError):
+                    validate_assignment(job)
 
     def test_missing_parent_identity_fails_before_branch_copy(self):
         (self.path.parent / "worker.json").unlink()

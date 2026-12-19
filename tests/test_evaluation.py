@@ -15,9 +15,10 @@ DEPTHS = (2, 3, 4, 6)
 
 
 def _tasks():
-    for block in range(6):
+    for block in range(10):
         for depth in DEPTHS:
-            for fmt, pe in [("mix", "nope"), ("mix", "rope"), *((f, "rope") for f in FORMATS)]:
+            single = FORMATS if depth == 4 else ()
+            for fmt, pe in [("mix", "nope"), ("mix", "rope"), *((f, "rope") for f in single)]:
                 phase = "A" if fmt == "mix" else "B"
                 cell = f"{block+1:02d}-L{depth}-{pe}"
                 parent = f"P{cell}-mix"
@@ -43,7 +44,7 @@ def _tasks():
 
 def test_grid_schedule_and_counts():
     tasks = list(_tasks())
-    assert Counter(t["phase"] for t in tasks) == {"A": 48, "B": 192}
+    assert Counter(t["phase"] for t in tasks) == {"A": 80, "B": 80}
     for phase in ("A", "B"):
         grid = [t for t in tasks if t["phase"] == phase]
         evaluation._check_schedule(phase, grid)
@@ -51,6 +52,7 @@ def test_grid_schedule_and_counts():
             grid[:-1],
             grid + [grid[0]],
             [dict(grid[0], seed=1)] + grid[1:],
+            [dict(grid[0], depth=6)] + grid[1:],
             [dict(grid[0], parent_id="P01-L6-rope-mix")] + grid[1:],
             [dict(grid[0], joint_steps=64000)] + grid[1:],
         ):
@@ -58,10 +60,8 @@ def test_grid_schedule_and_counts():
                 evaluation._check_schedule(phase, invalid)
     with pytest.raises(ValueError, match="trained"):
         evaluation._grid({"phase": "P"})
-    assert sum(len(evaluation._grid(t)) for t in tasks) == 13488
-    assert (
-        sum((len(evaluation._grid(t)) + 2) * (8 if t["fmt"] == "mix" else 1) for t in tasks) * 2560
-        == 45219840
+    assert evaluation._counts(tasks, range(640)) == dict(
+        jobs=160, snapshots=6160, format_panels=12640, trees=640, question_instances=32358400
     )
 
 
@@ -81,14 +81,20 @@ def test_score_must_match_task_step_bank_and_weights(tmp_path):
         evaluation._read_score(path, source)
 
 
-def test_six_paired_seeds_and_degenerate_direction():
-    base = np.tile([1.0, 0.9, 0.8, 0.7, 0.1, 0.5, 0.4, 0.3], (6, 5, 1))
+def test_ten_paired_seeds_and_degenerate_direction():
+    base = np.tile([1.0, 0.9, 0.8, 0.7, 0.1, 0.5, 0.4, 0.3], (10, 5, 1))
     result = analysis.primary(dict.fromkeys(["R01", "R02", "R03"], base), range(4, 9), 1, 30)
-    assert result["A"]["intersection_p"] == result["B"]["intersection_p"] == 1 / 64
+    assert result["A"]["intersection_p"] == result["B"]["intersection_p"] == 1 / 1024
     assert not result["A"]["all_directions"]
     assert result["R01"]["directions"]["Q23"]["simultaneous_lower"] is None
-    assert result["R02"]["wins_gap"] == result["R02"]["wins_hits"] == 6
-    assert paired_sign_p([0, 1, 1, 1, 1, 1]) == 7 / 64
+    assert result["R02"]["wins_gap"] == result["R02"]["wins_hits"] == 10
+    assert paired_sign_p([0] + [1] * 9) == 11 / 1024
+    assert paired_sign_p([0, 0] + [1] * 8) == 56 / 1024
+    for misses, passes in ((1, True), (2, False)):
+        base[:misses] = 0
+        result = analysis.primary(dict.fromkeys(["R01", "R02", "R03"], base), range(4, 9), 1, 30)
+        assert result["A"]["overall"] is passes
+        assert result["B"]["overall"] is passes
 
 
 def _row(views, yes):
@@ -198,8 +204,11 @@ def test_shared_depth_summary_is_paired_and_no_parent_double_charge(tmp_path, mo
     def fake_score(path, source):
         j = index[path.parent.name]
         t = int(path.stem)
-        # The 20 predicted comparisons have twelve wins at L4 only.
-        good = j["phase"] == "B" and j["depth"] == 4 and j["fmt"] in ("N", "NH") and t > 64000
+        # Only the N and NH branches improve after step 64k, yielding 12 of 20 hits.
+        if j["phase"] == "A":
+            good = j["depth"] == 6 and t == 128000
+        else:
+            good = j["fmt"] in ("N", "NH") and t > 64000
         panels = ("main", "rename1", "rename2") if t == 128000 else ("main",)
         formats = FORMATS if j["phase"] == "A" else [j["fmt"]]
         return {panel: dict.fromkeys(formats, _row(views, good)) for panel in panels}
@@ -214,33 +223,38 @@ def test_shared_depth_summary_is_paired_and_no_parent_double_charge(tmp_path, mo
     main = read(tmp_path / "summary/primary.json")
     sec = read(tmp_path / "summary/secondary.json")
     assert not main["A"]["overall"]
-    assert main["B"]["intersection_p"] == 1 / 64
+    assert main["R01"]["formats"] == main["R02"]["formats"] == dict.fromkeys(FORMATS, 0.25)
+    assert main["B"]["intersection_p"] == 1 / 1024
     assert main["R03-shared"]["formats"]["N"] == pytest.approx(63 / 128)
     assert main["R03-shared"]["point"]["hits"] == 12
-    assert len(main["R03-shared"]["by_block"]) == 6
-    assert sec["B_depth"]["equal_depth"]["formats"]["N"] == pytest.approx(63 / 512)
-    assert (
-        sec["B_depth"]["4"]["point"]["hits"] == 12 and sec["B_depth"]["6"]["point"]["ties"] == 20
-    )
-    assert len(sec["B2"]) == 192
+    assert main["R03-shared"]["depth"] == 4
+    assert len(main["R03-shared"]["by_block"]) == 10
+    assert set(sec["B_depth"]) == {"4"}
+    assert sec["B_depth"]["4"]["formats"] == main["R03-shared"]["formats"]
+    assert sec["B_depth"]["4"]["point"]["hits"] == 12
+    assert len(sec["B_depth"]["4"]["directions"]) == 20
+    assert "B_auc" not in sec["depth_contrasts"]
+    assert "Equal mean" not in (tmp_path / "summary/README.md").read_text()
+    assert len(sec["B2"]) == 80
     assert sec["B2"][0]["midpoint_64k"]["J"] == 0
     assert sec["B2"][0]["midpoint_64k"]["censored"]
     assert sec["B2"][0]["early"] == 0
     audit = sec["fixed_warmup"]
-    assert audit["by_depth"]["4"]["common_pass_B"]["blocks"] == [1, 2, 3, 4, 5]
-    assert audit["common_pass_A"]["rope"]["blocks"] == [1, 2, 3, 4, 5]
-    assert audit["common_pass_A"]["nope"]["blocks"] == [1, 2, 3, 4, 5]
+    assert audit["by_depth"]["4"]["common_pass_B"]["blocks"] == list(range(1, 10))
+    assert audit["common_pass_A"]["rope"]["blocks"] == list(range(1, 10))
+    assert audit["common_pass_A"]["nope"]["blocks"] == list(range(1, 10))
     assert audit["by_depth"]["4"]["B"]["N"]["status_counts"]["BELOW_GATE_FIXED"] == 1
-    assert audit["costs"]["physical"]["examples"] == (48 * 24000 + 240 * 128000) * 64
-    assert audit["costs"]["logical"]["examples"] == 240 * 152000 * 64
-    assert audit["costs"]["physical"]["seconds"] == 48 * 10 + 240 * 100
-    assert audit["costs"]["physical"]["tokens"] == 48 * 128 + 240 * 256
-    assert audit["costs"]["physical"]["padding"] == 48 * 12 + 240 * 23
-    assert len(audit["parents"]) == 48
+    assert audit["costs"]["physical"]["examples"] == (80 * 24000 + 160 * 128000) * 64
+    assert audit["costs"]["logical"]["examples"] == 160 * 152000 * 64
+    assert audit["costs"]["physical"]["seconds"] == 80 * 10 + 160 * 100
+    assert audit["costs"]["physical"]["tokens"] == 80 * 128 + 160 * 256
+    assert audit["costs"]["physical"]["padding"] == 80 * 12 + 160 * 23
+    assert len(audit["parents"]) == 80
     assert audit["parents"]["P01-L4-rope-mix"]["branches"] == 9
     assert audit["parents"]["P01-L4-nope-mix"]["branches"] == 1
-    assert main["counts"]["format_panels"] == 17664
-    assert len((tmp_path / "summary/curves.csv").read_text().splitlines()) == 17665
+    assert Counter(p["branches"] for p in audit["parents"].values()) == {1: 70, 9: 10}
+    assert main["counts"]["format_panels"] == 12640
+    assert len((tmp_path / "summary/curves.csv").read_text().splitlines()) == 12641
     for grid in (tasks[:-1], tasks + [tasks[0]]):
         with pytest.raises(ValueError):
             evaluation.summarize(tmp_path, grid, views, training=tmp_path, bank_hash="b")
@@ -275,19 +289,21 @@ def test_unsealed_training_never_reaches_the_test_bank(tmp_path, monkeypatch):
 
 
 def test_joint_draws_across_depth_changes_and_encodings():
-    values = np.zeros((6, 4, 5, 8))
+    values = np.zeros((10, 4, 5, 8))
     values[:, 2, :, 0] = 1.0
-    values[:, 3, :, 2] = 1.0
-    values[:, 0, :, 2] = np.arange(6)[:, None] / 10
+    values[:, 0, :, 2] = np.arange(10)[:, None] / 10
+    values[:, 3, :, 2] = values[:, 0, :, 2] + 0.1
     a = dict(rope=values, nope=values.copy())
-    _, diag = analysis.depth_summary(a, values, range(4, 9), 2, 50)
+    with pytest.raises(ValueError, match="4-layer"):
+        analysis.depth_summary(a, values, range(4, 9), 2, 50)
+    _, diag = analysis.depth_summary(a, values[:, 2], range(4, 9), 2, 50)
     assert diag["rope"]["N_H_reversal"]
-    assert diag["rope"]["N_H_6_minus_4"]["estimate"] == -2
-    assert diag["rope"]["H_A_2_minus_3"]["estimate"] == pytest.approx(0.25)
+    assert diag["rope"]["N_H_6_minus_4"]["estimate"] == pytest.approx(-1.55)
+    assert diag["rope"]["H_A_2_minus_3"]["estimate"] == pytest.approx(0.45)
     # The random effects are equal and cancel draw by draw.
     assert set(diag["N_H_6_minus_4_rope_minus_nope"].values()) == {0}
     values[:, 3, :, 0] = 1.0
-    _, diag = analysis.depth_summary(a, values, range(4, 9), 2, 50)
+    _, diag = analysis.depth_summary(a, values[:, 2], range(4, 9), 2, 50)
     assert not diag["rope"]["N_H_reversal"]
 
 

@@ -23,12 +23,8 @@ _MODELS = {
 }
 _SEED = 73129  # Used only by this synthetic check.
 _STEPS = 3
-_PROFILES = (
-    (6, "rope", FORMATS),
-    (6, "nope", FORMATS),
-    (2, "rope", ("JI",)),
+_PROFILES = tuple((depth, pe, FORMATS) for depth in (2, 3, 4, 6) for pe in ("rope", "nope")) + (
     (4, "rope", ("JI",)),
-    (6, "rope", ("JI",)),
 )
 
 

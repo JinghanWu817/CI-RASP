@@ -21,15 +21,20 @@ def study():
     config = json.loads(CONFIG.read_text(encoding="utf-8"))
     seeds = config["seeds"]
     if (
-        config["blocks"] != {"P": 6, "A": 6, "B": 6}
+        config["blocks"] != {"P": 10, "A": 10, "B": 10}
         or config["formal_stages"] != ["P", "A", "B"]
-        or config["grid"] != {"depths": [2, 3, 4, 6], "position": ["rope", "nope"]}
+        or config["grid"]
+        != {
+            "depths": [2, 3, 4, 6],
+            "position": ["rope", "nope"],
+            "single_depth": 4,
+        }
         or config["warm_steps"] != 24000
         or config["mixed_steps"] != 128000
         or config["single_steps"] != 128000
         or config["binding_design"]["wd"] != 0.3
         or config["binding_design"]["mode"] != "shared-fixed"
-        or seeds["formal"] != list(range(6))
+        or seeds["formal"] != list(range(10))
     ):
         raise ValueError("Unexpected shared-prefix matrix")
     roots = list(seeds["formal"])

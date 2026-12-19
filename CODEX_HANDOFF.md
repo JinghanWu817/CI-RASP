@@ -1,10 +1,10 @@
-# CI-RASP · RQ2 v3.0.0 lab handoff
+# CI-RASP · RQ2 v4.0.0 lab handoff
 
-This release covers the full six-seed RQ2 study, including independent scoring and the aggregate results package. The earlier `rq2-v2.0.0` W/V run is complete. Use a new workspace for v3. No W/V jobs, inherited development weights, C decision or LLM evaluation are needed.
+This release covers the full ten-seed RQ2 study, including independent scoring and the aggregate results package. The earlier `rq2-v2.0.0` W/V run is complete. Use a fresh workspace for v4. Keep earlier results and checkpoints in their original workspaces. No W/V jobs, inherited development weights, C decision or LLM evaluation are needed.
 
 ## Verify the checkout
 
-Start from a clean clone of [CI-RASP](https://github.com/JinghanWu817/CI-RASP) at tag `rq2-v3.0.0`. Compare the commit with the one in the handoff message. Keep the protocol, code, seeds, and thresholds as released.
+Start from a clean clone of [CI-RASP](https://github.com/JinghanWu817/CI-RASP) at tag `rq2-v4.0.0`. Compare the commit with the one in the handoff message. Keep the protocol, code, seeds, and thresholds as released.
 
 Use Python 3.11 or newer with a compatible CUDA build of PyTorch (2.5 to below 3), NumPy (1.26 to below 3) and pytest (7.4 to below 10). Reuse the working lab environment or prepare an isolated one. If dependencies are missing, install a CUDA build suitable for the host first, then run `python -m pip install -e '.[test,train]'`. The launcher imports this checkout directly.
 
@@ -12,7 +12,7 @@ Use Python 3.11 or newer with a compatible CUDA build of PyTorch (2.5 to below 3
 set -euo pipefail
 export PYTHON="$(command -v python)"
 git rev-parse HEAD
-test "$(git rev-parse HEAD)" = "$(git rev-parse 'rq2-v3.0.0^{commit}')"
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'rq2-v4.0.0^{commit}')"
 ./lab plan
 ./lab plan | "$PYTHON" -c 'import json, pathlib, sys
 plan = json.load(sys.stdin)
@@ -20,7 +20,7 @@ if plan["release"] != pathlib.Path("scripts/rq2.sha256").read_text().strip():
     raise SystemExit("Release fingerprint mismatch")'
 ```
 
-Expect `rq2-frozen`, 48 P parents, 48 A models, 192 B models and 13,488 scoring snapshots. RQ2 training, data generation and independent scoring are enabled. The RQ3 inference switch remains off. Running `./lab plan` only displays settings.
+Expect `rq2-frozen`, seeds 0–9, 80 P parents, 80 A models, 80 B models and 6,160 scoring snapshots. P and A cover depths 2, 3, 4 and 6. B uses only four-layer RoPE. RQ2 training, data generation and independent scoring are enabled. The RQ3 inference switch remains off. Running `./lab plan` only displays settings.
 
 ## Allocate and run
 
@@ -41,8 +41,8 @@ sbatch scripts/slurm.sh rq2 --workdir "$WORK" --approve-rq2
 
 The controller verifies the release, probes the workspace, reruns `./lab check` with GPUs hidden and reads the offline RQ3 plan without making any model requests. It then checks all four GPUs with disposable synthetic inputs. If the technical checks pass, let the controller complete the following stages automatically.
 
-1. Generate training and development data locally. Train all 48 mixed binding parents for 24k updates each.
-2. Run all 48 mixed and 192 single-format children for 128k joint updates each. Four workers share one queue. Every assigned seed continues, including a parent with weak binding. A low score is a recorded scientific outcome.
+1. Generate training and development data locally. Train all 80 mixed binding parents for 24k updates each.
+2. Run all 80 mixed and 80 single-format children for 128k joint updates each. For each seed, the four-layer RoPE parent supplies one mixed and eight single-format children. Every other parent supplies just one mixed child. Four workers share one queue. Every assigned seed continues, including a parent with weak binding. A low score is a recorded scientific outcome.
 3. Verify all training records, shared weights, step-zero predictions and checkpoint hashes. Only after this audit may the controller build the independent 640-tree panel and score the assigned snapshots.
 4. Produce the aggregate ZIP and its SHA-256 sidecar. This finishes the RQ2 allocation.
 

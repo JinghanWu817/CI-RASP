@@ -168,9 +168,10 @@ def test_interrupted_parent_finishes_all_24k_and_preserves_decoder(harness, tmp_
 
 def test_paired_branches_share_prefix_and_start_predictions(harness, tmp_path):
     run, events = harness
-    prefix = run(_job("P", depth=2))
-    a = _job("A", prefix, depth=2)
-    b = _job("B", prefix, fmt="N", depth=2)
+    parent = _job("P", depth=4)
+    prefix = run(parent)
+    a = _job("A", prefix, depth=4)
+    b = _job("B", prefix, fmt="N", depth=4)
     mixed = run(a, log_every=8000, resume_every=16000)
     events.stop = (False, 16001)
     with pytest.raises(InterruptedError):
@@ -223,7 +224,7 @@ def test_paired_branches_share_prefix_and_start_predictions(harness, tmp_path):
     from ci_rasp.rq2 import diagnostics, costs
 
     rows, cross, controls = [], {}, {}
-    gates = list(diagnostics._parents(tmp_path / prefix["job"], _job("P", depth=2), prefix, rows))
+    gates = list(diagnostics._parents(tmp_path / prefix["job"], parent, prefix, rows))
     assert len(rows) == 8 * 24 and len(gates) == 8
     n = next(g for g in gates if g["format"] == "N")
     assert n["first_pass"] == 2000 and n["drop"] == pytest.approx(0.07)
@@ -240,7 +241,7 @@ def test_paired_branches_share_prefix_and_start_predictions(harness, tmp_path):
 
     # The controller must find every declared checkpoint and diagnostic on disk.
     baseline = {}
-    for job in (_job("P", depth=2), a, b):
+    for job in (parent, a, b):
         path = tmp_path / job["id"]
         emitted = {
             p.relative_to(path).as_posix()

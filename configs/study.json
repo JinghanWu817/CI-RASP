@@ -12,14 +12,14 @@
     "max_drop": 160, "high_max_drop": 240
   },
   "data": {"train":8000,"dev":2000,"dev4":320,"fresh":320,"test":640,"llm":250,"paired":50},
-  "blocks":{"P":6,"A":6,"B":6},
+  "blocks":{"P":10,"A":10,"B":10},
   "seeds": {
-    "formal": [0, 1, 2, 3, 4, 5],
+    "formal": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
     "data_seed": 1000, "panel_seed": 1001, "probe_seed": 1002,
     "test_seed": 2000, "bootstrap_seed": 3000,
     "rq3_seed": 4000
   },
-  "grid":{"depths":[2,3,4,6],"position":["rope","nope"]},
+  "grid":{"depths":[2,3,4,6],"position":["rope","nope"],"single_depth":4},
   "warm_steps":24000,
   "mixed_steps":128000,
   "single_steps":128000,

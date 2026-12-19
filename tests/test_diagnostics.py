@@ -34,12 +34,13 @@ def test_status_only_extrapolates_measured_cells(tmp_path, monkeypatch):
 
 def test_cross_fresh_distinguishes_training_from_reading():
     cross = {
-        (0, 2, 8000, f, g): 0.6 + 0.05 * (f == "N") + 0.10 * (g == "N") + 0.2 * (f == g == "N")
+        (9, 4, 8000, f, g): 0.6 + 0.05 * (f == "N") + 0.10 * (g == "N") + 0.2 * (f == g == "N")
         for f in FORMATS
         for g in FORMATS
     }
     result = list(diag._contrasts(cross))
     assert len(result) == 4
+    assert {(r["seed"], r["depth"]) for r in result} == {(9, 4)}
     first = result[0]
     assert (first["f"], first["g"]) == ("N", "H")
     assert first["training"] == pytest.approx(0.15)

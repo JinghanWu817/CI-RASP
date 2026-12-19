@@ -43,7 +43,7 @@ def test_scope_and_release_interlocks(tmp_path, simulated_release):
 @pytest.fixture
 def lab(tmp_path, monkeypatch, simulated_release):
     # Use real controller dispatch boundaries and receipts. Replace the hardware, numeric
-    # computation and large files with distinct tiny identities for each of all 288 jobs.
+    # computation and large files with distinct tiny identities for each of all 240 jobs.
     events = []
     opts = {"gpu": True, "model": "RTX A6000", "fail_score": False, "bad": False}
 
@@ -126,7 +126,7 @@ def lab(tmp_path, monkeypatch, simulated_release):
 
     def score(args, verified_digest):
         events.append("score")
-        assert events.count("verified") >= 288
+        assert events.count("verified") >= 240
         approval, out = study.start(args, "score")
         assert verified_digest == approval["upstream"] == sha(args.source / "complete.json")
         if opts["fail_score"]:
@@ -156,9 +156,9 @@ def lab(tmp_path, monkeypatch, simulated_release):
 def test_full_run_and_repackage(lab):
     root, events, opts = lab
     main(command(root))
-    assert events[:5] == ["offline", "gpu", "banks", ("dispatch", 48), ("dispatch", 240)]
+    assert events[:5] == ["offline", "gpu", "banks", ("dispatch", 80), ("dispatch", 160)]
     assert events[-1] == "score"
-    assert events.count("verified") == 288
+    assert events.count("verified") == 240
     p = read(root / "progress.json")
     assert p["outcome"] == "COMPLETE"
     path = root / p["archive"]
@@ -168,6 +168,7 @@ def test_full_run_and_repackage(lab):
             digest, name = line.split()
             assert digest == sha256(z.read(name)).hexdigest()
         assert set(SCORES).issubset(z.namelist())
+        assert z.read("summary.md").count(b"80/80") == 3
         assert not any(n.endswith((".pt", ".jsonl")) for n in z.namelist())
     events.clear()
     main(command(root))

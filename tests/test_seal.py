@@ -17,9 +17,9 @@ def test_snapshots_and_frame_grid():
 
 
 def test_seal_rejects_missing_mismatched_records(tmp_path):
-    p = next(matrix.jobs("P"))
     h = hashlib.sha256(b"fixture").hexdigest()
     j = next(matrix.jobs("B"))
+    p = next(job for job in matrix.jobs("P") if matrix.parent_key(job) == matrix.parent_key(j))
     j.update(parent_sha256=h, parent_id=p["id"], signature=fingerprint(j))
     paths = {}
     for name in seal.artifacts(j):
@@ -64,13 +64,18 @@ def test_seal_rejects_missing_mismatched_records(tmp_path):
 
 
 def test_paired_fresh_predictions(tmp_path):
-    a, b = [next(matrix.jobs(s)) for s in ("A", "B")]
     start = tmp_path / "frames/000000.json"
-    table = {f: dict(pred_sha256=fingerprint(f)) for f in FORMATS}
-    write(start, dict(fresh=table, cross_fresh=table))
     initial = {}
-    seal._verify_start(tmp_path, a, initial)
-    seal._verify_start(tmp_path, b, initial)
+    for a in matrix.jobs("A"):
+        table = {f: dict(pred_sha256=fingerprint([a["id"], f])) for f in FORMATS}
+        write(start, dict(fresh=table))
+        seal._verify_start(tmp_path, a, initial)
+    assert len(initial) == 80
+    for b in matrix.jobs("B"):
+        parent = f"A{b['block'] + 1:02d}-L4-rope-mix"
+        table = {f: dict(pred_sha256=fingerprint([parent, f])) for f in FORMATS}
+        write(start, dict(cross_fresh=table))
+        seal._verify_start(tmp_path, b, initial)
     table["MD"]["pred_sha256"] = "?" * 64
     write(start, dict(cross_fresh=table))
     with pytest.raises(ValueError, match="Missing"):
