@@ -167,36 +167,21 @@ class TrainingChecks(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaisesRegex(FloatingPointError, name):
                     _binding_guard("cpu", tmp, 0.3)
 
-    def test_order_resume_preserves_local_stage1(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            stage1 = Path(tmp) / "stage1.pt"
-            src = Path(tmp) / "source.pt"
-            net = SimpleNamespace(base=torch.nn.Linear(1, 1))
-            meta = {"seed": 17}
-            job = dict(
-                warm_start=str(src),
-                warm_sha256=persistence.save(
-                    src,
-                    dict(
-                        kind="stage1",
-                        model=net.base.state_dict(),
-                        gate={"gate_step": 1},
-                        identity="base",
-                        **meta,
-                    ),
-                ),
-            )
-            worker._restore_decoder(net, job, stage1, "paired", meta, None)
-            before = persistence.digest(stage1)
-            recovered = dict(
-                model=net.base.state_dict(), gate={"gate_step": 1}, stage1_sha256=before
-            )
-            src.unlink()
-            worker._restore_decoder(net, job, stage1, "paired", meta, recovered)
-            self.assertEqual(before, persistence.digest(stage1))
-            stage1.write_bytes(b"corrupt")
-            with self.assertRaises(ValueError):
-                worker._restore_decoder(net, job, stage1, "paired", meta, recovered)
+    def test_prediction_digest_preserves_view_and_question_order(self):
+        from hashlib import sha256
+
+        net = network.Arm(17, 2, "rope")
+        views = [fixture(), fixture()]
+        for start, v in zip((0, 4), views):
+            v.s, v.t, v.y = (values[start : start + 4] for values in (v.s, v.t, v.y))
+        bank = batches.Bank(views, ("N",), "cpu")
+        expected = inference.evaluate(net, bank, detailed=True)["N"]
+        row = inference.evaluate(net, bank, prediction_hash=True)["N"]
+        first, second = expected["pred"]
+        self.assertEqual(len(first), 4)
+        self.assertEqual(row["pred_sha256"], sha256(bytes(first + second)).hexdigest())
+        self.assertNotIn("pred", row)
+        self.assertNotIn("pred_sha256", expected)
 
     def test_resume_rejects_other_identity_and_corruption(self):
         with tempfile.TemporaryDirectory() as tmp:

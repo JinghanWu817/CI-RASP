@@ -29,3 +29,23 @@ def matched_controls(views, preds):
         buckets[kind + "_focus"].append(all(x[0] for x in xs))
         buckets[kind + "_whole"].append(all(all(x) for x in xs))
     return {k: dict(n=len(v), rate=mean(v)) for k, v in buckets.items()}
+
+
+def direction_controls(views, preds):
+    """Both orientations must be correct. The alternate training rows are shuffled."""
+    outcome = defaultdict(list)
+    if not views:
+        raise ValueError("Missing directional training rows")
+    for v, answers in zip(views, preds, strict=True):
+        if v.kind != "direction" or len(answers) != 8 or any(a not in (0, 1) for a in answers):
+            raise ValueError("Expected predictions for the directional supplement")
+        ok = {(s, t): a == y for s, t, a, y in zip(v.s, v.t, answers, v.y, strict=True)}
+        pairs = {(s, t) for s, t in ok if s < t and (t, s) in ok}
+        if len(pairs) != 2 or sum(s == 0 for s, t in pairs) != 1:
+            raise ValueError("Expected one root and one non-root reversal")
+        for s, t in pairs:
+            role = "root" if s == 0 else "nonroot"
+            outcome[role + "_both"].append(ok[s, t] and ok[t, s])
+            outcome[role + "_positive"].append(ok[t, s])
+            outcome[role + "_negative"].append(ok[s, t])
+    return {k: dict(n=len(v), rate=mean(v)) for k, v in outcome.items()}

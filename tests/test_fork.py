@@ -22,12 +22,13 @@ class SharedParentChecks(unittest.TestCase):
         self.root = Path(directory.name)
         self.net = SimpleNamespace(base=torch.nn.Linear(1, 1, bias=False))
         self.path = self.root / "P01-L4-rope-mix" / "stage1.pt"
-        self.stage1 = self.root / "C01-L4-rope-N" / "stage1.pt"
-        common = dict(seed=9001, wd=0.1, tau=5000, depth=4, pe="rope")
+        self.stage1 = self.root / "B01-L4-rope-N" / "stage1.pt"
+        common = dict(seed=0, wd=0.3, tau=24000, depth=4, pe="rope")
         gate = {
             f: dict(
-                gate_step=5000,
+                gate_step=24000,
                 gate_status="BELOW_GATE_FIXED" if f == "N" else "PASS_FIXED",
+                gate_min=0.7 if f == "N" else 0.99,
                 gate_rates={f: 0.7 if f == "N" else 0.99},
             )
             for f in FORMATS
@@ -39,13 +40,23 @@ class SharedParentChecks(unittest.TestCase):
             identity="shared-warmup",
             formats=list(FORMATS),
             model={"weight": torch.ones(1, 1)},
-            gate=dict(gate_step=5000, by_format=gate),
+            gate=dict(
+                gate_step=24000,
+                gate_rates={f: row["gate_rates"][f] for f, row in gate.items()},
+                gate_min=0.7,
+                gate_status="PARENT_FIXED",
+                by_format=gate,
+            ),
             token_totals={"1": 123, "2": 0},
             padding_totals={"1": 45, "2": 0},
             **common,
         )
         self.job = dict(
-            phase="C",
+            phase="B",
+            mode="fork",
+            order=True,
+            warm_steps=0,
+            joint_steps=128000,
             block=0,
             id=self.stage1.parent.name,
             fmt="N",
@@ -60,7 +71,7 @@ class SharedParentChecks(unittest.TestCase):
 
     def test_all_eight_children_have_identical_prefix_and_separate_gates(self):
         for fmt in FORMATS:
-            child = self.root / f"C01-L4-rope-{fmt}" / "stage1.pt"
+            child = self.root / f"B01-L4-rope-{fmt}" / "stage1.pt"
             job = dict(self.job, id=child.parent.name, fmt=fmt)
             with torch.no_grad():
                 self.net.base.weight.zero_()
@@ -76,20 +87,53 @@ class SharedParentChecks(unittest.TestCase):
                 )
                 self.assertFalse(child.with_suffix(suffix).samefile(self.path.with_suffix(suffix)))
 
+    def test_mixed_child_receives_all_eight_parent_gate_records(self):
+        for depth in (2, 3, 4, 6):
+            for pe in ("rope", "nope"):
+                with self.subTest(depth=depth, pe=pe):
+                    suffix = f"06-L{depth}-{pe}-mix"
+                    parent = self.root / ("P" + suffix) / "stage1.pt"
+                    child = self.root / ("A" + suffix) / "stage1.pt"
+                    source = dict(self.parent, seed=5, depth=depth, pe=pe, job_id="P" + suffix)
+                    write_json(
+                        parent.parent / "worker.json",
+                        dict(id="P" + suffix, identity=source["identity"]),
+                    )
+                    job = dict(
+                        self.job,
+                        block=5,
+                        seed=5,
+                        depth=depth,
+                        pe=pe,
+                        fmt="mix",
+                        phase="A",
+                        id="A" + suffix,
+                        parent_id="P" + suffix,
+                        parent_sha256=save(parent, source),
+                    )
+                    gate, _, _ = restore_parent(self.net, job, child, None)
+                    self.assertEqual(gate, source["gate"])
+
+    def test_missing_parent_identity_fails_before_branch_copy(self):
+        (self.path.parent / "worker.json").unlink()
+        with self.assertRaises(ValueError):
+            restore_parent(self.net, self.job, self.stage1, None)
+        self.assertFalse(self.stage1.exists())
+
     def test_worker_gate_keeps_a_branch_with_unstable_binding(self):
         from ci_rasp.rq2.worker import _finish_gate
 
-        for step in range(1000, 5001, 1000):
+        for step in range(1000, 24001, 1000):
             formats = {
                 fmt: dict(
-                    hits=7680 if fmt == "N" and step == 5000 else 8000,
-                    bind=0.96 if fmt == "N" and step == 5000 else 1.0,
+                    hits=7680 if fmt == "N" and step == 24000 else 8000,
+                    bind=0.96 if fmt == "N" and step == 24000 else 1.0,
                 )
                 for fmt in FORMATS
             }
             record = dict(step=step, formats=formats, probe=formats, passed=True)
             write_json(self.path.parent / "gates" / f"{step:06d}.json", record)
-        gate = _finish_gate(dict(mode="fixed", fmt="mix"), self.path.parent, record)
+        gate = _finish_gate(self.path.parent, record)
         digest = save(self.path, dict(self.parent, gate=gate))
         child, _, _ = restore_parent(
             self.net, dict(self.job, parent_sha256=digest), self.stage1, None
@@ -99,8 +143,8 @@ class SharedParentChecks(unittest.TestCase):
 
     def test_wrong_source_even_with_recomputed_hash(self):
         changes = (
-            dict(seed=9002),
-            dict(wd=0.3),
+            dict(seed=1),
+            dict(wd=0.1),
             dict(tau=4000),
             dict(depth=3),
             dict(pe="nope"),
@@ -110,10 +154,10 @@ class SharedParentChecks(unittest.TestCase):
             dict(kind="decoder"),
             dict(identity="another-job"),
             dict(gate=dict(self.parent["gate"], gate_step=4000)),
-            dict(gate=dict(gate_step=5000, by_format={})),
+            dict(gate=dict(gate_step=24000, by_format={})),
             dict(
                 gate=dict(
-                    gate_step=5000,
+                    gate_step=24000,
                     by_format=dict(
                         self.parent["gate"]["by_format"], N=self.parent["gate"]["by_format"]["MD"]
                     ),
@@ -127,10 +171,28 @@ class SharedParentChecks(unittest.TestCase):
                 restore_parent(self.net, dict(self.job, parent_sha256=checksum), self.stage1, None)
         self.assertFalse(self.stage1.exists())
 
+    def test_wrong_per_format_status_or_rate_cannot_reach_a_branch(self):
+        gate = self.parent["gate"]
+        for change in (dict(gate_status="PARENT_FIXED"), dict(gate_min=0.99)):
+            bad = dict(gate["by_format"]["N"], **change)
+            altered = dict(gate, by_format=dict(gate["by_format"], N=bad))
+            checksum = save(self.path, dict(self.parent, gate=altered))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                restore_parent(self.net, dict(self.job, parent_sha256=checksum), self.stage1, None)
+            self.assertFalse(self.stage1.exists())
+
     def test_wrong_assignment_or_hash(self):
         for change in (
             dict(block=1),
-            dict(phase="B"),
+            dict(seed=True),
+            dict(block=False),
+            dict(mode="fixed"),
+            dict(order=False),
+            dict(warm_steps=1),
+            dict(pe="nope", id="B01-L4-nope-N", parent_id="P01-L4-nope-mix"),
+            dict(depth=2),
+            dict(parent_id="P01-L2-rope-mix"),
+            dict(phase="A"),
             dict(fmt="mix"),
             dict(parent_id="../P01-L4-rope-mix"),
             dict(parent_sha256="0" * 64),

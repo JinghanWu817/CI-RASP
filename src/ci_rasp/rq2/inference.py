@@ -1,5 +1,6 @@
 """Evaluation helpers. A checkpoint always contains a standalone classifier."""
 
+from hashlib import sha256
 from pathlib import Path
 
 import torch
@@ -9,7 +10,7 @@ from .persistence import load
 
 
 @torch.inference_mode()
-def evaluate(net, bank, *, limit=None, binding_only=False, detailed=False):
+def evaluate(net, bank, *, limit=None, binding_only=False, detailed=False, prediction_hash=False):
     """Return unrounded scores. Ranking and predictions use class 0 on ties."""
     training = net.training
     net.eval()
@@ -61,6 +62,11 @@ def evaluate(net, bank, *, limit=None, binding_only=False, detailed=False):
                 final_rms=(sum(energies) / (pred.numel() * h.size(-1))).sqrt().item(),
                 common_rms=(sum(means) / pred.numel()).square().mean().sqrt().item(),
             )
+            if prediction_hash:
+                # One byte per predicted class, in view and question order.
+                row["pred_sha256"] = sha256(
+                    pred.to(torch.uint8).cpu().numpy().tobytes()
+                ).hexdigest()
             if detailed:
                 row.update(
                     tree_j=tree_j.long().tolist(), pred=pred.tolist(), endpoint_hits=hit.tolist()

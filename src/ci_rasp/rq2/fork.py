@@ -1,34 +1,45 @@
-"""Initialize eight single-format C branches from one mixed P checkpoint."""
+"""Share one verified mixed prefix across its assigned joint readers."""
 
 import json
 import re
 import shutil
 
 from ..formats import FORMATS
+from ..matrix import jobs, parent_key
 from .persistence import _atomic, digest, load
-from .windows import DECAYS, WINDOWS
+
+
+def validate_assignment(job):
+    """Check the frozen matrix before using any job field to locate a checkpoint."""
+    phase = job.get("phase")
+    if phase not in ("P", "A", "B"):
+        raise ValueError("Unknown training phase")
+    spec = next((j for j in jobs(phase) if j["id"] == job.get("id")), None)
+    if spec is None or any(
+        type(job.get(k)) is not type(v) or job[k] != v for k, v in spec.items()
+    ):
+        raise ValueError("Job differs from the assigned shared training matrix")
+    if job.get("warm_start") or job.get("warm_sha256"):
+        raise ValueError("External warm starts are not supported")
+    if phase == "P":
+        if "parent_id" in job or "parent_sha256" in job:
+            raise ValueError("A warm-up cannot inherit another parent")
+        return
+    expected = next(p["id"] for p in jobs("P") if parent_key(p) == parent_key(job))
+    checksum = job.get("parent_sha256")
+    if (
+        job.get("parent_id") != expected
+        or not isinstance(checksum, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", checksum)
+    ):
+        raise ValueError("Invalid shared parent ID or digest")
 
 
 def _parent(job, stage1):
-    """Check the assignment before constructing the sibling path."""
-    name = job.get("parent_id", "")
-    fmt = job["fmt"]
-    if not re.fullmatch(r"P0[1-6]-L4-rope-mix", name):
-        raise ValueError("Invalid shared parent ID")
-    block = int(name[1:3]) - 1
-    child = f"C{block+1:02d}-L4-rope-{fmt}"
-    if (
-        job["phase"] != "C"
-        or job.get("block", block) != block
-        or job.get("id", child) != child
-        or fmt not in FORMATS
-        or (job["depth"], job["pe"]) != (4, "rope")
-        or type(job["tau"]) is not int
-        or job["tau"] not in WINDOWS
-        or job["wd"] not in DECAYS
-        or not re.fullmatch(r"[0-9a-f]{64}", job.get("parent_sha256", ""))
-    ):
-        raise ValueError("Invalid C branch assignment")
+    validate_assignment(job)
+    if job["phase"] == "P" or job["id"] != stage1.parent.name:
+        raise ValueError("Invalid branch destination")
+    name = job["parent_id"]
     path = stage1.parent.parent / name / "stage1.pt"
     source = load(path, job["parent_sha256"])
     expected = dict(
@@ -41,15 +52,20 @@ def _parent(job, stage1):
     if any(source.get(k) != v or type(source[k]) is not type(v) for k, v in expected.items()):
         raise ValueError("Stage-1 metadata differs from assigned parent")
     marker = path.parent / "worker.json"
-    if not source.get("identity"):
+    if not source.get("identity") or not marker.is_file():
         raise ValueError("Missing parent identity")
-    if marker.exists():
-        worker = json.loads(marker.read_text())
-        if worker["id"] != name or worker["identity"] != source["identity"]:
-            raise ValueError("Parent worker identity mismatch")
+    worker = json.loads(marker.read_text())
+    if worker.get("id") != name or worker.get("identity") != source["identity"]:
+        raise ValueError("Parent worker identity mismatch")
     gate = source["gate"]
     records = gate.get("by_format", {})
-    if gate.get("gate_step") != job["tau"] or set(records) != set(FORMATS):
+    if (
+        gate.get("gate_step") != job["tau"]
+        or gate.get("gate_status") != "PARENT_FIXED"
+        or set(records) != set(FORMATS)
+        or set(gate.get("gate_rates", {})) != set(FORMATS)
+        or gate.get("gate_min") != min(gate["gate_rates"].values())
+    ):
         raise ValueError("Incomplete shared parent gate record")
     for f, record in records.items():
         rates = record.get("gate_rates", {})
@@ -57,10 +73,13 @@ def _parent(job, stage1):
             record.get("gate_step") != job["tau"]
             or set(rates) != {f}
             or not 0 <= rates[f] <= 1
-            or ("gate_rates" in gate and gate["gate_rates"].get(f) != rates[f])
+            or gate["gate_rates"][f] != rates[f]
+            or record.get("gate_min") != rates[f]
+            or record.get("gate_status")
+            not in ("PASS_FIXED", "BELOW_GATE_FIXED", "UNSTABLE_FIXED")
         ):
             raise ValueError(f"Wrong warm-up record for {f}")
-    return path, source, records[fmt]
+    return path, source, gate if job["phase"] == "A" else records[job["fmt"]]
 
 
 def _totals(source, recovered, key):

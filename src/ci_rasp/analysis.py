@@ -50,7 +50,10 @@ def primary(arrays, heights, seed, draws=20000, alpha=0.025):
     dist = {}
     for (name, rule), sample in zip(labels.items(), samples):
         block = arrays[name].mean(1)
-        per_seed = [score(rows, vector(b), rule)[0] for b in block]
+        per_seed = [
+            dict(score(rows, vector(b), rule)[0], block=i, formats=vector(b))
+            for i, b in enumerate(block)
+        ]
         mean = block.mean(0)
         stats, _ = score(rows, vector(mean), rule)
         effects = [r["gap"] for r in per_seed]
@@ -64,6 +67,12 @@ def primary(arrays, heights, seed, draws=20000, alpha=0.025):
             formats=vector(mean),
             point=stats,
             by_block=per_seed,
+            blocks=len(per_seed),
+            wins_gap=sum(v > 1e-9 for v in effects),
+            wins_hits=sum(v > 1e-9 for v in fractions),
+            gap_interval=list(
+                map(float, np.quantile(boot[:, : -len(BASELINES)].mean(1), [0.025, 0.975]))
+            ),
             sign_gap=paired_sign_p(effects),
             sign_hits=paired_sign_p(fractions),
         )
@@ -71,7 +80,7 @@ def primary(arrays, heights, seed, draws=20000, alpha=0.025):
         p = max(out[m][key] for m in members for key in ["sign_gap", "sign_hits"])
         supported = True
         for extra in [False, True]:
-            sl = slice(-4, None) if extra else slice(None, -4)
+            sl = slice(-len(BASELINES), None) if extra else slice(None, -len(BASELINES))
             errors = np.column_stack([dist[m][2][:, sl] - dist[m][1][sl] for m in members])
             critical = float(np.quantile(errors.max(1), 1 - alpha, method="higher"))
             for m in members:
@@ -110,6 +119,7 @@ def _floor(x):
     gap = float((hi - lo).mean())
     return dict(
         n00=int(((hi == 0) & (lo == 0)).sum()),
+        common_failure=float(((hi == 0) & (lo == 0)).mean()),
         n=int(np.broadcast(hi, lo).size),
         q=q,
         r=gap / q if q else None,
@@ -130,17 +140,30 @@ def secondary(j, correct, heights):
             rescued=float((diff > 0).mean()),
             broken=float((diff < 0).mean()),
             net=float(diff.mean()),
+            by_rewrite={
+                f"{low}_to_{high}": dict(
+                    rescued=float((diff[..., i, k] > 0).mean()),
+                    broken=float((diff[..., i, k] < 0).mean()),
+                    net=float(diff[..., i, k].mean()),
+                )
+                for i, high in enumerate(FORMATS[:5])
+                for k, low in enumerate(FORMATS[5:])
+            },
         )
         d = x.mean((0, 2))
         v = vector(d.mean(0))
-        old = score(rules(), v, "v2")[0]
+        old, margins = score(rules(), v, "v2")
         g23 = d[:, 2:5].mean(1) - d[:, 5:].mean(1)
         g = _gain(x)
         p3 = g[:, :, levels >= 7].mean((0, 2)) - g[:, :, levels <= 5].mean((0, 2))
         by_pe[pe] = dict(
             P1=old["gap"],
+            P1_legacy=dict(point=old, margins=margins),
             P2=p2,
             P3=float(p3.mean()),
+            J_by_height={
+                str(h): vector(x[:, :, levels == h].mean((0, 1, 2))) for h in np.unique(levels)
+            },
             P3_by_depth=dict(zip(map(str, depths), map(float, p3))),
             P4=dict(H_A=v["H"] - v["A"], interaction=(v["H"] - v["A"]) - (v["NH"] - v["N"])),
             P6=dict(
@@ -158,3 +181,70 @@ def secondary(j, correct, heights):
     change = vector((j["rope"].astype(float) - j["nope"]).mean((0, 1, 2)))
     by_pe["M01"] = {k: change["MD"] - change[k] for k in ("H", "JI", "A", "JC", "JF")}
     return by_pe
+
+
+def depth_summary(a, b, heights, seed, draws):
+    """Paired descriptive intervals. Keep the same block and height draws as primary()."""
+    depths = (2, 3, 4, 6)
+    sources = {"rope": a["rope"], "nope": a["nope"], "B_auc": b}
+    # Draw all depths jointly so a change in a contrast includes its covariance.
+    keys = [(key, i) for key in sources for i in range(len(depths))]
+    obs = [sources[key][:, i] for key, i in keys]
+    samples = paired_draws(obs, heights, seed, draws)
+    tables = {
+        k: np.concatenate((x.mean((0, 1))[None], boot))
+        for k, x, boot in zip(keys, obs, samples, strict=True)
+    }
+
+    def interval(values):
+        lo, hi = np.quantile(values[1:], [0.025, 0.975])
+        return dict(estimate=float(values[0]), lo=float(lo), hi=float(hi))
+
+    register = rules()
+    _, proj = _contrast(register, "RoPE")
+    b_rows = {}
+    for i, d in enumerate((*depths, "equal_depth")):
+        if d == "equal_depth":
+            v = np.mean([tables["B_auc", k] for k in range(4)], axis=0)
+            by_seed = b.mean((1, 2))
+        else:
+            v = tables["B_auc", i]
+            by_seed = b[:, i].mean(1)
+        point, margins = score(register, vector(v[0]), "RoPE")
+        differences = v @ proj
+        b_rows[str(d)] = dict(
+            formats=vector(v[0]),
+            point=point,
+            by_block=[vector(row) for row in by_seed],
+            intervals={f: interval(v[:, k]) for k, f in enumerate(FORMATS)},
+            directions={pair: interval(differences[:, k]) for k, pair in enumerate(margins)},
+        )
+    contrasts = {}
+    changes = {}
+    for key in sources:
+        v = np.stack([tables[key, i] for i in range(4)])
+
+        def gap(f, g):
+            return v[..., FORMATS.index(f)] - v[..., FORMATS.index(g)]
+
+        h_a = gap("H", "A")
+        n_h = gap("N", "H")
+        p9 = v[..., 2:5].mean(-1) - v[..., 5:].mean(-1)
+        changes[key] = n_h[3] - n_h[2]
+        contrasts[key] = dict(
+            H_A_2_minus_3=interval(h_a[0] - h_a[1]),
+            P9_2_minus_3=interval(p9[0] - p9[1]),
+            N_H_6_minus_4=interval(changes[key]),
+            N_H_reversal=bool(n_h[2, 0] > 0 and n_h[3, 0] < 0),
+            by_depth={
+                str(d): dict(
+                    H_A=interval(h_a[i]),
+                    N_H=interval(n_h[i]),
+                    JI_JF=interval(gap("JI", "JF")[i]),
+                    P9=interval(p9[i]),
+                )
+                for i, d in enumerate(depths)
+            },
+        )
+    contrasts["N_H_6_minus_4_rope_minus_nope"] = interval(changes["rope"] - changes["nope"])
+    return b_rows, contrasts

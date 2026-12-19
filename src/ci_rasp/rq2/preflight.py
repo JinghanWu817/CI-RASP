@@ -1,20 +1,35 @@
-"""Disposable GPU checks for the lab's four-card development allocation."""
+"""Disposable synthetic GPU checks for one homogeneous four-card allocation."""
 
 from concurrent.futures import ProcessPoolExecutor
 import math
 import multiprocessing as mp
 from pathlib import Path
 import platform
+import re
+import subprocess
 from tempfile import TemporaryDirectory
 from time import monotonic
+from uuid import UUID
 
 from ..data import View
 from ..formats import FORMATS
 from ..policy import study
 
 _MIB = 1 << 20
+_MODELS = {
+    "RTX 6000 ADA GENERATION": ("RTX 6000 Ada", "8.9"),
+    "RTX 6000 ADA": ("RTX 6000 Ada", "8.9"),
+    "RTX A6000": ("RTX A6000", "8.6"),
+}
 _SEED = 73129  # Used only by this synthetic check.
-_PROFILES = ((6, "rope", FORMATS), (6, "nope", FORMATS), (4, "rope", ("JI",)))
+_STEPS = 3
+_PROFILES = (
+    (6, "rope", FORMATS),
+    (6, "nope", FORMATS),
+    (2, "rope", ("JI",)),
+    (4, "rope", ("JI",)),
+    (6, "rope", ("JI",)),
+)
 
 
 def _fixture():
@@ -40,13 +55,54 @@ def _validate_host(torch, gpus):
             f"Expected four assigned GPUs, got {gpus} with {len(visible)} visible. "
             "Check the allocation and CUDA_VISIBLE_DEVICES"
         )
+    assigned = None
+    seen = set()
     for device in gpus:
         props = torch.cuda.get_device_properties(device)
-        if "RTX 6000 ADA" not in props.name.upper() or props.total_memory < 44 * 2**30:
+        name = " ".join(props.name.upper().split()).removeprefix("NVIDIA ")
+        card = _MODELS.get(name)
+        capability = f"{props.major}.{props.minor}"
+        # CUDA reports usable memory. ECC and driver reservations can reduce it.
+        if not card or capability != card[1] or not 44 * 2**30 <= props.total_memory <= 48 * 2**30:
             raise RuntimeError(
-                f"{device} reports {props.name}, {props.total_memory // _MIB} MiB. "
-                "Expected an RTX 6000 Ada 48 GB"
+                f"{device} reports {props.name}, CC {capability}, {props.total_memory // _MIB} MiB. "
+                "Expected RTX 6000 Ada or RTX A6000 with 48 GB"
             )
+        if assigned and card != assigned:
+            raise RuntimeError(f"{device} is a {card[0]}. All four cards must be {assigned[0]}")
+        assigned = card
+        # Check physical identities without recording host identifiers in the report.
+        try:
+            uid = UUID(str(getattr(props, "uuid", "")).lower().removeprefix("gpu-"))
+        except ValueError as exc:
+            raise RuntimeError(f"{device} has no valid GPU UUID") from exc
+        if not uid.int or uid in seen:
+            raise RuntimeError(f"{device} has a missing or repeated GPU UUID")
+        seen.add(uid)
+    return assigned
+
+
+def _driver_version():
+    """Pin the Linux NVIDIA driver independently of the PyTorch CUDA build."""
+    try:
+        version = Path("/sys/module/nvidia/version").read_text().strip()
+    except OSError:
+        version = ""
+    pattern = r"[0-9]+(?:\.[0-9]+){1,3}"
+    if re.fullmatch(pattern, version):
+        return version
+    try:
+        output = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Cannot read the NVIDIA driver version") from exc
+    versions = {line.strip() for line in output.splitlines()}
+    if len(versions) != 1 or not re.fullmatch(pattern, version := versions.pop()):
+        raise RuntimeError("Missing or inconsistent NVIDIA driver version")
+    return version
 
 
 def _validate_metrics(values):
@@ -143,20 +199,26 @@ def _profile(device, depth, pe, formats, cfg, scratch):
     joint_cap = budgets["mixed_steps" if formats == FORMATS else "single_steps"]
     for warm in (True, False):
         head = None if warm else head_init(seed_for(_SEED, "order")).to(device)
-        lr = worker.rate(cfg, 1, budgets["warm_steps"] if warm else joint_cap, warm)
-        opt, params = worker.optimizer(net, head, 0.1 if warm else cfg.joint_wd, lr)
+        cap = budgets["warm_steps"] if warm else joint_cap
+        lr = worker.rate(cfg, 1, cap, warm)
+        wd = budgets["binding_design"]["wd"] if warm else cfg.joint_wd
+        opt, params = worker.optimizer(net, head, wd, lr)
         targets = [net.base.blocks[1].qkv.weight]
         if not warm:
             targets.extend([net.base.answer.weight, head[1].weight])
         initial = [p.detach().clone() for p in targets]
         torch.cuda.synchronize(device)
         start = monotonic()
-        batches = bank.batches(1, _SEED, warm, cfg.microbatch)
-        metrics = worker.update(net, head, opt, params, batches, warm, lr)
+        # Later updates include AdamW's resident moments in the backward peak.
+        for step in range(1, _STEPS + 1):
+            batches = bank.batches(step, _SEED, warm, cfg.microbatch)
+            lr = worker.rate(cfg, step, cap, warm)
+            metrics = worker.update(net, head, opt, params, batches, warm, lr)
+            values = {name: v.item() for name, v in metrics.items()}
+            _validate_metrics(values)
         torch.cuda.synchronize(device)
-        values = {name: v.item() for name, v in metrics.items()}
         values["seconds"] = monotonic() - start
-        _validate_metrics(values)
+        values["steps"] = _STEPS
         for p, before in zip(targets, initial):
             if p.dtype != torch.float32 or p.grad is None or not torch.isfinite(p).all():
                 raise FloatingPointError("Expected finite FP32 parameters with gradients")
@@ -173,12 +235,18 @@ def _profile(device, depth, pe, formats, cfg, scratch):
     with TemporaryDirectory(dir=scratch) as tmp:
         token = f"fixture-{device}-{depth}-{pe}"
         Resume(Path(tmp), token).commit(
-            2, 1, model=net.base.state_dict(), head=head.state_dict(), optimizer=opt.state_dict()
+            2,
+            _STEPS,
+            model=net.base.state_dict(),
+            head=head.state_dict(),
+            optimizer=opt.state_dict(),
         )
         state = Resume(Path(tmp), token).restore()
         net.base.load_state_dict(state["model"])
         head.load_state_dict(state["head"])
         opt.load_state_dict(state["optimizer"])
+        if state["step"] != _STEPS or opt.state[targets[0]]["step"].item() != _STEPS:
+            raise RuntimeError("Wrong joint optimizer cursor after recovery")
         report["checkpoint_verified"] = True
 
     # Use the worker's panel batch width and compare every question in the
@@ -197,6 +265,7 @@ def _profile(device, depth, pe, formats, cfg, scratch):
         report["max_logit_error"] = (packed[0] - independent).abs().max().item()
         report["ji_slots"] = b.x.size(1)
     report["peak_mib"] = torch.cuda.max_memory_allocated(device) / _MIB
+    report["peak_reserved_mib"] = torch.cuda.max_memory_reserved(device) / _MIB
     report["seconds"] = monotonic() - started
     return report
 
@@ -225,7 +294,8 @@ def _check_device(device, scratch):
         finally:
             torch.cuda.empty_cache()
     peak = max(p["peak_mib"] for p in profiles)
-    if free / _MIB - peak < 1024:
+    reserved = max(p["peak_reserved_mib"] for p in profiles)
+    if free / _MIB - max(peak, reserved) < 1024:
         raise RuntimeError("Less than 1 GiB headroom for full study banks after the fixture")
     return dict(
         device=device,
@@ -233,6 +303,7 @@ def _check_device(device, scratch):
         total_mib=total // _MIB,
         free_mib=free // _MIB,
         peak_mib=peak,
+        peak_reserved_mib=reserved,
         seconds=monotonic() - start,
         binding_guard=binding_guard,
         profiles=profiles,
@@ -240,10 +311,11 @@ def _check_device(device, scratch):
 
 
 def run_checks(gpus: list[str], scratch: Path) -> dict:
-    """Use one process per assigned device. The caller verifies development approval."""
+    """Run synthetic checks on each assigned device after release approval."""
     import torch
 
-    _validate_host(torch, gpus)
+    model, capability = _validate_host(torch, gpus)
+    driver = _driver_version()
     scratch.mkdir(parents=True, exist_ok=True)
     reports = []
     with ProcessPoolExecutor(max_workers=4, mp_context=mp.get_context("spawn")) as pool:
@@ -257,6 +329,9 @@ def run_checks(gpus: list[str], scratch: Path) -> dict:
         passed=True,
         torch=str(torch.__version__),
         cuda=torch.version.cuda,
+        model=model,
+        compute_capability=capability,
+        driver=driver,
         tf32=False,
         devices=reports,
     )

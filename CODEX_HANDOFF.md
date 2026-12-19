@@ -1,64 +1,71 @@
-# CI-RASP · W/V lab handoff
+# CI-RASP · RQ2 v3.0.0 lab handoff
 
-**Release [rq2-v2.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v2.0.0) · development only.** Run preflight, W and V, including two mixed-parent diagnostic traces (VP). Return the review bundle to Jinghan and stop. This handoff ends before any choice about C, formal training, independent test generation or LLM evaluation.
+This release covers the full six-seed RQ2 study, including independent scoring and the aggregate results package. The earlier `rq2-v2.0.0` W/V run is complete. Use a new workspace for v3. No W/V jobs, inherited development weights, C decision or LLM evaluation are needed.
 
-## Prepare the allocation
+## Verify the checkout
 
-Use a clean checkout of the tag on a Linux host. Request four RTX 6000 Ada 48 GB GPUs on one node, 16 CPU cores and 96 GiB host RAM. Use an absolute, private, persistent work directory outside the checkout. Check the lab quota and free space. Development needs at least 48 GiB. Allow 400 GiB if the same storage will also hold a later formal run. The filesystem must support advisory locks, hard links and atomic renames.
+Start from a clean clone of [CI-RASP](https://github.com/JinghanWu817/CI-RASP) at tag `rq2-v3.0.0`. Compare the commit with the one in the handoff message. Keep the protocol, code, seeds, and thresholds as released.
 
-Use Python 3.11+ with NumPy 1.26–2.x, pytest 7.4–9.x and a CUDA build of PyTorch 2.5–2.x compatible with the host. Prefer an existing lab environment. If dependencies are missing, use an isolated environment. With PyTorch already installed, `python -m pip install -e '.[test]'` supplies the other packages. Activate the same environment in the batch job.
-
-From the tagged checkout, set `WORK` to the chosen directory and check the revision. No dataset download or credentials are needed.
+Use Python 3.11 or newer with a compatible CUDA build of PyTorch (2.5 to below 3), NumPy (1.26 to below 3) and pytest (7.4 to below 10). Reuse the working lab environment or prepare an isolated one. If dependencies are missing, install a CUDA build suitable for the host first, then run `python -m pip install -e '.[test,train]'`. The launcher imports this checkout directly.
 
 ```bash
 set -euo pipefail
-umask 077
-: "${WORK:?Set WORK to a persistent absolute directory outside Git}"
-export WORK
 export PYTHON="$(command -v python)"
-test "$(git rev-parse HEAD)" = "$(git rev-parse 'rq2-v2.0.0^{commit}')"
-test -z "$(git status --porcelain)"
-./lab doctor
+git rev-parse HEAD
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'rq2-v3.0.0^{commit}')"
 ./lab plan
-test "$(./lab plan | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["release"])')" = "$(cat scripts/rq2.sha256)"
+./lab plan | "$PYTHON" -c 'import json, pathlib, sys
+plan = json.load(sys.stdin)
+if plan["release"] != pathlib.Path("scripts/rq2.sha256").read_text().strip():
+    raise SystemExit("Release fingerprint mismatch")'
 ```
 
-## Launch once
+Expect `rq2-frozen`, 48 P parents, 48 A models, 192 B models and 13,488 scoring snapshots. RQ2 training, data generation and independent scoring are enabled. The RQ3 inference switch remains off. Running `./lab plan` only displays settings.
 
-On the allocated node, use this single command.
+## Allocate and run
+
+Request **one Linux node with four identical 48 GB GPUs**. Use either NVIDIA RTX 6000 Ada or NVIDIA RTX A6000 (Ampere). Request 16 CPU cores and 96 GiB of RAM. Set `WORK` to an absolute private path on persistent storage outside the checkout. Check both free space and user quota. Reserve at least 320 GiB, preferably 512 GiB, and allow about 100,000 files and directories. The filesystem must support advisory locks, hard links and atomic replacement.
+
+Run from the checkout root with the environment active. Choose **one** method. The explicit approval below covers this full RQ2 allocation.
 
 ```bash
-./lab rq2 --workdir "$WORK" --approve-development
+# Within an existing allocation
+./lab rq2 --workdir "$WORK" --approve-rq2
 ```
 
-For Slurm, submit the same command through the supplied wrapper **instead** of running it interactively. Use the lab's account, partition, time limit and GPU constraints. The wrapper requests four GPUs. Make sure the job inherits the selected environment.
+On Slurm, the template requests four GPUs. Supply the site's partition, GPU model constraint, account and time limit on the submission command as needed. Confirm that the workers see the same Python environment and storage.
 
 ```bash
-sbatch scripts/slurm.sh rq2 --workdir "$WORK" --approve-development
+sbatch scripts/slurm.sh rq2 --workdir "$WORK" --approve-rq2
 ```
 
-Keep the command and the release fixed. The development scope rejects a C choice or an existing formal run. It uses `$WORK/rq2-dev` so a later authorized phase can reuse its receipts. The standalone `round1` command has a separate work layout.
+The controller verifies the release, probes the workspace, reruns `./lab check` with GPUs hidden and reads the offline RQ3 plan without making any model requests. It then checks all four GPUs with disposable synthetic inputs. If the technical checks pass, let the controller complete the following stages automatically.
 
-1. **Preflight** runs the offline tests and a local configuration check, then verifies all four GPUs, including FP32, TF32 off, fused AdamW protection of unused rows, gradients, memory and checkpoint recovery. Only after these checks does the controller build the development data locally from fixed seeds.
-2. **W** compares two binding weight decays and 22 common durations across 128 warm-up jobs. If no window qualifies, review the diagnostic bundle. Keep all settings unchanged.
-3. **V** checks the W selection on fresh seeds and a disjoint panel. Two VP traces measure mixed-parent readiness. If the first gate passes, all 32 V models run 128k joint updates. The second gate checks late binding retention and curve stability. The [protocol](docs/PROTOCOL.md) gives the exact thresholds.
-4. **Review** ends this allocation unconditionally. A passing decision records eligibility only. The job cannot start A, B, P, C, O, independent scoring or RQ3 in this scope.
+1. Generate training and development data locally. Train all 48 mixed binding parents for 24k updates each.
+2. Run all 48 mixed and 192 single-format children for 128k joint updates each. Four workers share one queue. Every assigned seed continues, including a parent with weak binding. A low score is a recorded scientific outcome.
+3. Verify all training records, shared weights, step-zero predictions and checkpoint hashes. Only after this audit may the controller build the independent 640-tree panel and score the assigned snapshots.
+4. Produce the aggregate ZIP and its SHA-256 sidecar. This finishes the RQ2 allocation.
 
-## Inspect, recover and return
-
-Use `./lab status "$WORK"` for saved progress. Check scheduler state separately. After a technical interruption, wait for the previous allocation to end, then use the same command, work directory, release and environment. Preserve the original logs, banks and checkpoints. A failed scientific gate calls for review without changing the settings or trying a new seed.
-
-The controller prints the ZIP and its matching `.zip.sha256` path. Use the latest archive named in `$WORK/progress.json`. Check the checksum from the directory containing the ZIP.
+## Monitor and resume
 
 ```bash
-(
-  cd "$WORK"
-  archive="$("$PYTHON" -c 'import json; print(json.load(open("progress.json"))["archive"])')"
-  sha256sum -c "$archive.sha256"
-  "$PYTHON" -m zipfile -t "$archive"
-)
+./lab status "$WORK"
+./lab status "$WORK/rq2-main"
 ```
 
-Return both files privately to Jinghan through the existing lab handoff channel. Include the commit, outcome, phase, scheduler ID, W choice, V checks and any parent minimum below 90%. If the run stopped early, include the phase and reason. If no bundle exists, report the failure and private log location. Keep raw data and weights on the lab host.
+The first command shows progress and timing coverage. The second lists unfinished training jobs and durable steps once training has begun. Inspect `progress.json`, `preflight.json` and the private scheduler log for details. Keep scheduler records across allocations for resource accounting.
 
-The historical [rq2-v1.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v1.0.0) remains available for reproducing the earlier design.
+After a transient interruption, let the previous allocation end. Repeat the original command with the **same** work directory, release, GPU model, driver and software versions. The controller resumes from verified checkpoints. Preserve the whole work directory. If a technical check fails, keep the diagnostics and report the issue instead of changing the study settings.
+
+## Return files
+
+Check `progress.json` for `COMPLETE` or `STOPPED` and the archive name. A stopped run may have only partial diagnostics. Verify the latest archive from its own directory.
+
+```bash
+cd "$WORK"
+archive=$("$PYTHON" -c 'import json; print(json.load(open("progress.json"))["archive"])')
+sha256sum -c "$archive.sha256"
+"$PYTHON" -m zipfile -t "$archive"
+```
+
+Give the lab operator the ZIP and its matching `.zip.sha256` file for private return to Jinghan. Include the commit, GPU model, outcome, elapsed allocation time and any interruptions. Keep the full work directory with all datasets, weights and logs on the server. See the [training guide](docs/TRAINING.md) for the files and the [protocol](docs/PROTOCOL.md) for the comparisons.

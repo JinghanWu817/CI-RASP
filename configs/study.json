@@ -5,38 +5,28 @@
   "allow_data_generation": true,
   "allow_test_access": true,
   "allow_inference": false,
-  "formal_stages": ["A", "B"],
+  "formal_stages": ["P", "A", "B"],
   "binding_design": {
-    "version": "abc", "panel_views": 1000, "w_min_per_arm": 30, "w_min_per_cell": 3,
-    "stable_frames": 3, "min_hits": 7600, "high_hits": 7760,
-    "max_drop": 160, "high_max_drop": 240, "v_min_per_arm": 15, "v_b_floor": 7360,
-    "c_review_below": 7200, "c_seed_blocks": 6, "c_authorization": "manual"
-  },
-  "promotion": {
-    "w_min_pass": 60, "w_min_per_cell": 3,
-    "v_min_pass": 30, "v_min_retained": 30, "v_min_per_cell": 1,
-    "v_min_stable": 28, "max_abs_drift": 0.02, "window_steps": 16000
+    "mode": "shared-fixed", "wd": 0.3, "threshold": 0.95,
+    "panel_views": 1000, "stable_frames": 3, "min_hits": 7600, "high_hits": 7760,
+    "max_drop": 160, "high_max_drop": 240
   },
   "data": {"train":8000,"dev":2000,"dev4":320,"fresh":320,"test":640,"llm":250,"paired":50},
-  "blocks":{"W":4,"V":2,"A":20,"B":20,"O":20},
+  "blocks":{"P":6,"A":6,"B":6},
   "seeds": {
-    "W": [100, 101, 102, 103],
-    "V": [200, 201],
-    "formal": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+    "formal": [0, 1, 2, 3, 4, 5],
     "data_seed": 1000, "panel_seed": 1001, "probe_seed": 1002,
-    "test_seed": 2000,
-    "bootstrap_seed": 3000,
+    "test_seed": 2000, "bootstrap_seed": 3000,
     "rq3_seed": 4000
   },
-  "grid":{"depths":[2,3,4,6],"position":["rope","nope"],"warm_wd":[0.1,0.3]},
+  "grid":{"depths":[2,3,4,6],"position":["rope","nope"]},
   "warm_steps":24000,
   "mixed_steps":128000,
   "single_steps":128000,
   "training":{
     "warm_peak":0.0003,"joint_peak":0.00015,"lr_floor":0.00003,
     "warmup":500,"decay_start":12000,"joint_wd":0.1,
-    "gate_every":1000,"gate_rate":0.95,"gate_patience":2,
-    "log_every":250,"resume_every":1000,"microbatch":64
+    "gate_every":1000,"log_every":250,"resume_every":1000,"microbatch":64
   },
   "analysis":{"bootstrap_draws":20000,"alpha":0.025}
 }

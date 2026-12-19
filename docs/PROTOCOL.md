@@ -1,6 +1,6 @@
 # Predictions and inference
 
-**Frozen RQ2 protocol (rq2-v2.0.0).** The current allocation covers W, V and the two VP diagnostic traces. Formal training and scoring require a separate authorization after development review. The [historical protocol](https://github.com/JinghanWu817/CI-RASP/blob/rq2-v1.0.0/docs/PROTOCOL.md) remains available at `rq2-v1.0.0`. RQ3 is a separate proposal. Study settings are in [study.json](../configs/study.json). Read the [register](../src/ci_rasp/directions.csv) as hypotheses. A dash means the rule abstains. The rows carry no measured scores.
+**Frozen protocol · `rq2-v3.0.0`.** One authorized allocation covers both RQ2 arms and independent scoring after verification of all training artifacts. RQ3 is a separate proposal. Study settings are in [study.json](../configs/study.json). Read the [register](../src/ci_rasp/directions.csv) as hypotheses. A dash means the rule abstains. The rows carry no measured scores.
 
 ## RQ1 · Structural cues
 
@@ -45,76 +45,81 @@ The empirical hypothesis concerns which operations a finite-width model learns. 
 
 Compare all 28 format pairs with four simple rules. These prefer indentation, named closes then indentation, shorter input or smaller endpoint distance. For each pair, give a rule the score of its chosen side or their mean on abstention. Average over all 28 before subtracting utilities. The lexical rankings are specified in the register. In RQ3 also compare actual input token count and tokenizer-specific endpoint distance on each tree. Q15, Q19 and Q23–Q25 distinguish the structural rules from the named-first heuristic. The earlier 21-direction rule and that heuristic make identical choices here.
 
-## RQ2 · Learning and fixed-weight transfer
+## RQ2 · Representation at inference and during learning
 
-The [training recipe](TRAINING.md) introduces name binding to help models learn random identifiers. It supervises two heads in block 2 on first name mentions. A holds model weights fixed across formats at evaluation. B holds training examples fixed across separate learners. C holds the weights at the start of joint training fixed within each seed. These controls leave room for differences in endpoint accuracy, which we measure throughout.
+**RQ2a asks whether rewriting a tree changes accuracy at fixed weights.** A mixed model answers the same questions in each of the eight formats. The tree, preorder, names, queries and decoder weights stay fixed. R01 covers NoPE and R02 covers RoPE.
 
-| Phase | Design | Jobs | Purpose |
-|---|---|---:|---|
-| W | 4 seeds × 16 configurations × 2 binding weight decays | 128 | Choose one weight decay and one duration τ for B and C |
-| V | 2 new seeds × 16 configurations | 32 | Verify the selection before formal training |
-| VP | 2 mixed binding traces | 2 | Inspect readiness of the proposed C parents |
-| A | 20 seeds × 4 depths × RoPE/NoPE | 160 | R01 and R02 at fixed weights after 128k joint updates |
-| B | 20 seeds × 8 separate formats | 160 | R03 over 68 joint snapshots |
-| P and C · optional | 6 mixed parents, each with 8 separate branches | 6 + 48 | Paired sensitivity to warm-up content |
+**RQ2b asks how quickly a model learns ancestry when joint training uses a single format.** Eight RoPE models start from the same name-binding checkpoint. Each learns and is scored in its assigned format. R03-shared measures the area under these learning curves. Every model has already encountered all eight formats during binding, so this comparison measures learning after common exposure. The shared weights may encode structural information as well as name locations.
 
-Mixed configurations cover depths 2, 3, 4 and 6. B and C use four-layer RoPE. W uses seeds 100–103 and V uses 200–201. A and B pair seeds 0–19. C pairs with B seeds 0–5. Decoder initialization, order head and epoch permutations use separate reproducible streams. Development, independent test and bootstrap use seeds 1000, 2000 and 3000.
+### Paired design and budgets
 
-### Development panels
+Each of the six seeds 0–5 covers decoder depths 2, 3, 4 and 6. At each depth train a separate mixed binding parent for each positional encoding. Each RoPE parent supplies one mixed model and eight single-format models. Each NoPE parent supplies one mixed model. The [assignment](../src/ci_rasp/matrix.py) ties each model to its parent by seed, depth, positional encoding and checkpoint digest.
 
-Split the 2,000 matched development views into $D_W$ and $D_V$ by [intact counterfactual groups](../src/ci_rasp/rq2/panels.py), stratified by height and family. At each height assign each panel 50 Cross pairs and 25 Boundary quartets. Each half has 1,000 views and 8,000 questions per format. Shuffle sorted group IDs with PCG64 seed 1001. Check that shapes and groups are disjoint. A separate training probe of the same size and composition uses seed 1002. These views remain in training. The probe measures the training gap and does not select the schedule.
+| Phase | Jobs per seed | Jobs | Updates per job | Total updates |
+|---|---:|---:|---:|---:|
+| P · binding in all formats, both encodings | 4 × 2 | 48 | 24,000 | 1,152,000 |
+| A · mixed joint training, both encodings | 4 × 2 | 48 | 128,000 | 6,144,000 |
+| B · one format per model, RoPE | 4 × 8 | 192 | 128,000 | 24,576,000 |
 
-### W · Select one global warm-up
+Counting each parent once gives **31,872,000 optimizer updates**. The [training guide](TRAINING.md) specifies losses, learning rates, initialization and recovery. All paths have the same number of question presentations. Within joint training, B sees eight times as many presentations of its assigned format as A does. An A–B difference alone cannot isolate transfer between formats.
 
-Use only $D_W$ for selection. For binding weight decay 0.1 and 0.3, record joint endpoint accuracy every 1k steps. Mixed jobs qualify at the first two consecutive checks with every format at or above 95%, up to 24k. Extend the eight mixed four-layer RoPE traces to 24k for parent diagnostics while retaining their first pass. Run every single-format trace to 24k, including early successes.
+The [data design](DATA.md) uses 8,000 matched training views and an aligned alternate question bank. Joint training alternates the two banks by epoch. The order head and per-epoch permutations use separate random streams. The underlying questions, order and auxiliary head initialization are paired across sibling models. Data generation, binding-panel assignment, selection of the training probe, independent evaluation and the bootstrap use seeds 1000, 1001, 1002, 2000 and 3000 respectively.
 
-Consider τ from 3k to 24k in steps of 1k. For a single-format trace let $b_t$ be the fraction with both endpoints correct at check $t$ and $p_t=\min(b_{t-1}, b_t)$. Require three consecutive checks at or above 95% ending at τ. Also require the drop $\max_{2\le u\le t}p_u-p_t$ to be at most 2 percentage points if $p_t<97\%$, or 3 points otherwise. The latter is automatic at that level. It allows a decline from 99.5% to 97.4% without excusing a failed 95% check. Use raw counts and report low checks and excessive drop separately.
+### Binding and stability diagnostics
 
-For each candidate, mixed and single-format jobs must **each** qualify in at least 30 of 32 runs and at least 3 of 4 in every configuration. Mixed jobs can qualify at a different time from τ. Among eligible candidates [select](../src/ci_rasp/rq2/windows.py) the most single-format passes, then the earliest τ, then the most mixed passes, then the smaller decay. If no window qualifies, stop and return the traces. CI scores, format ranks and parent diagnostics never determine this choice.
+P runs for exactly 24,000 updates with matrix weight decay 0.3. Every 1,000 steps, score both endpoints on a fixed 1,000-view development panel (`dv`) and a matched training probe of the same size. Each panel contains 50 Cross pairs and 25 Boundary quartets per height, with all groups intact. A question counts as a binding success only if both first mentions are located. Record hits out of 8,000 questions per format, the endpoint rates, loss and training–development gap.
 
-### V · Validate once on new seeds
+For each format, let $b_t$ be the double-hit rate at the $t$-th check and $p_t=\min(b_{t-1},b_t)$ for $t\ge2$. Record the first check with $p_t\ge0.95$ and the decline $\max_{2\le t\le24}p_t-p_{24}$. At 24k apply the [fixed diagnostic](../src/ci_rasp/rq2/windows.py) in order.
 
-Lock the W choice before using $D_V$. Check the first two rows before the 32 joint runs. Require all four rows before sending the C decision for review.
+| Label | Condition |
+|---|---|
+| `BELOW_GATE_FIXED` | The final rate is below 95%. |
+| `UNSTABLE_FIXED` | The final rate reaches 95%, but any of the last three checks is below 95% or the decline exceeds its tolerance. |
+| `PASS_FIXED` | All three checks reach 95% and the decline stays within tolerance. |
 
-| Check | Condition | Coverage |
-|---|---|---|
-| Mixed warm-up | At the dynamic first pass on $D_W$, every format also reaches 95% on $D_V$ in those same two checks | ≥15/16, at least 1/2 in each configuration |
-| Single-format warm-up | Apply the W stability rule at τ on $D_V$. All 16 must also reach 92% at τ | ≥15/16 stable, at least 1/2 per format |
-| Retention | Every active format reaches 95% on $D_V$ at joint steps 112k, 120k and 128k | ≥30/32, at least 1/2 in all 16 configurations |
-| Stability | Absolute difference between the final two 16k windows of mean fresh J is at most 0.02 | ≥28/32 |
+The tolerance is 2 percentage points for $p_{24}<0.97$ and 3 points otherwise. A parent is stable if all eight formats pass. Flag a parent whose minimum final rate falls below 90% and identify all affected branches. Count each parent once.
 
-For stability, average the all-four-correct indicator over the 320 fresh trees and active formats at each frame. Then average frames in (96k, 112k] and (112k, 128k] with 4k spacing for mixed runs and 2k for separate runs. A low plateau can pass. Report absolute levels and floor effects. A failed check stops the workflow for review. The same V evidence cannot select another duration. Missing records, incorrect coverage, checksum failures and nonfinite values require a technical stop.
+**All assigned models continue through 128k joint updates.** Binding and curve diagnostics never trigger reselection, extra updates, seed replacement or early stopping. Report the full matrix first. Summaries restricted to parents stable in all eight formats are descriptive. Weak binding limits any attribution of a format effect to ancestry computation.
 
-### C review and formal training
+- Check binding on `dv` at joint steps 0, 2k, 4k, 8k, 16k, 112k, 120k and 128k. Retention requires at least 95% at each of the last three checks for the format in question.
+- On `fresh`, compare mean all-correct rates in (96k, 112k] and (112k, 128k]. For A, inspect each format and the mean of the eight formats at 4k intervals. For B, use its own format every 2k. A change of at most 2 percentage points in absolute value is stable. Report both levels, since a low plateau can also be stable.
+- At steps 0, 8k, 32k, 64k and 128k, evaluate every B model on all eight rewrites of `fresh`. Each seed and depth yields an 8 × 8 table of training format by evaluation format. Reading across a row holds weights fixed. Reading down a column holds evaluation format fixed. Inspect H/A, N/H, JI/JF and H/MD. At step zero, verify the prediction sequence for each rewrite against the paired RoPE A model. These tables are development diagnostics.
 
-**The development run stops for review after W/V, before A or B.** At the selected decay and τ, report the weakest seed and minimum binding by format in the four W mixed-parent traces on $D_W$ and two VP traces on $D_V$. Highlight minima below 90%. The decision to include or omit C requires human review of these records even when all rates are high. Bind that decision to the W/V evidence before formal training and retain it on recovery.
+### Independent evaluation
 
-- **A.** Start joint training at the mixed first pass on $D_W$ or at 24k with `BELOW_GATE_24K`. Compare the eight rewrites of each question at the same weights.
-- **B.** Use exactly τ binding updates for every seed and format. Take the prefix of the original 24k learning-rate schedule. Reset the optimizer before 128k joint updates.
-- **C.** For each of six seeds train a separate binding-only mixed parent P to τ. Verify identical decoder weights at the start of its eight branches. Pair order-head initialization, joint questions and 128k schedule with the matching B runs. Each target format contributes only 1/8 of the parent's examples. Sharing can transfer structure as well as binding.
+After all 288 jobs finish, the [training audit](../src/ci_rasp/seal.py) verifies assignments, parent digests, data exclusions, completion records, diagnostic frames, step-zero prediction hashes, checkpoint files and checksum sidecars. Any missing, inconsistent or nonfinite result requires a technical stop. Only after the audit can the controller generate the independent panel.
 
-Audit B and C at τ on $D_V$. Mark endpoint accuracy below 95% as `BELOW_GATE_FIXED`, accuracy at least 95% with a failed stability rule as `UNSTABLE_FIXED`, and all other cases as `PASS_FIXED`. Retain all assigned learners for the full joint schedule and analysis. Report first pass, actual switch, train–development gap, drop, status, final matched binding and exposure by format and seed. The secondary report lists the number of seed blocks where all eight learners passed at τ and their descriptive scores. Systematic binding differences limit interpretation to the complete training procedure.
+The panel contains 640 new trees, 128 per height from 4 through 8. Each tree has one source, two true ancestors and two depth-matched distractors. The tree indicator $J$ equals 1 when all four answers are correct and 0 otherwise. Report its mean. The targets precede the source, so success on this panel alone cannot establish correct handling of the left boundary.
 
-### Independent scoring
+| Arm | Joint steps scored | Decoder snapshots | Formats per snapshot |
+|---|---|---:|---:|
+| A | 0 and every 16k through 128k | 48 × 9 = 432 | 8 |
+| B | 0, 250, 500, 1k and every 2k through 128k | 192 × 68 = 13,056 | 1 |
 
-The [pre-scoring audit](../src/ci_rasp/seal.py) checks the W/V and training receipts, chosen branches, warm-up sources, excluded tree shapes, assignments and snapshots before creating any independent test panel. A and B contribute 12,320 decoder snapshots (160 × 9 plus 160 × 68). With C, this rises to 15,584. Parents have no CI scores. Reserve the independent panel for planned comparisons and deterministic recovery.
+At the final step, also evaluate two name permutations that preserve the held-out pair partition. Report them separately. The 13,488 snapshots and additional renamings yield 17,664 format-specific panel evaluations, or 45,219,840 question presentations. Repeated observations of one tree remain paired.
 
-The test has 128 trees per height from 4 through 8. Each tree contributes a binary $J$ equal to one if all four questions are correct. Compute the same statistic after two partition-preserving renamings at the final snapshot, reported separately. Matched eight-query controls on development blocks have separate denominators.
+### Primary estimands and inference
 
-- **R01 and R02.** Average final tree indicators over the four depths within each block and position condition. Compare the 23 or 20 directed pairs on block means. Report ties, mean and minimum oriented difference. Numerical ties within $10^{-9}$ count as non-wins.
-- **R03.** For B, integrate each tree's J by trapezoids over joint steps 0, 250, 500, 1k and every 2k through 128k. Divide by 128k and compare the 20 directions. The estimand is joint learning efficiency under an equal total training budget, including all binding outcomes. Report 32k and 64k areas, 64k J and final J descriptively.
-- **Overall criterion.** Per block, test both a positive mean directed margin and a strict hit fraction above one half. Use one-sided exact sign tests with zeros counted as non-wins. Family A takes the maximum of the four component p-values across R01 and R02. Family B takes the maximum of the two R03 p-values. Each uses 0.025. With 20 blocks each component needs 15 wins. The sign tests condition on the common panel.
-- **Simultaneous inference.** Resample whole seed blocks and whole trees within each height independently with replacement 20,000 times. Use the same draws across settings. Report percentile 95% intervals. For each family subtract the 97.5th percentile of the largest centered bootstrap error from every observed directed margin. The family has 43 or 20 margins. A claim about every pair requires every lower bound to exceed zero. Degenerate contrasts cannot support that claim. Baseline utility gains have their own secondary simultaneous bounds.
+| Claim | Measure within each seed | Directed pairs |
+|---|---|---:|
+| R01 | A, NoPE, final $J$ averaged equally across four depths | 23 |
+| R02 | A, RoPE, final $J$ averaged equally across four depths | 20 |
+| R03-shared | B, four-layer RoPE, normalized area under $J$ over 128k joint steps | 20 |
 
-### Secondary diagnostics
+For R03-shared, integrate each tree's 68 observations by the trapezoidal rule using the actual spacing between updates. Divide by 128,000. Report all four B depths and their equal-weight mean separately as secondary analyses. The primary depth stays fixed at four layers.
 
-**B costs.** Each learner sees $64\tau$ binding examples and 8,192,000 joint examples. B2 uses the second consecutive frame reaching 50% J, with 35% as a second threshold. Report $64t$ and $64(\tau+t)$ examples at joint step $t$. Non-events are right-censored at the respective caps. Adding a common prefix leaves rankings unchanged. A separate fixed-total-budget check reports J and normalized joint area through $128{,}000-\tau$ joint steps. Linearly interpolate the endpoint if needed. No CI curve is imputed during binding.
+For each claim, average over trees within a seed. For each directed pair in the register, subtract the alternative's score from the preferred format's score. Record the hit count, mean signed margin and smallest margin. Values within $10^{-9}$ of zero count as ties and contribute no wins.
 
-**Optional C.** In each of six paired seeds compute the mean signed AUC margin across the 20 RoPE directions separately for B and C. Report the six C minus B differences, format ranks and changed directions. The independent unit is the paired seed. C has no separate confirmatory test and cannot change R01–R03. See `secondary.json` under `B2` and `fixed_warmup` for the [cost and pairing reports](../src/ci_rasp/rq2/costs.py).
+**The independent replication unit is a seed block.** For each claim run two one-sided exact sign tests. The first asks whether the probability over seeds of a positive within-seed mean directed margin exceeds one half. The second asks whether the probability of a strict majority of direction hits exceeds one half. Both target direction consistency across seeds. Report the magnitude of the mean effect separately. Use all six seeds and count ties as non-wins. Family A takes the maximum of the four component p-values for R01 and R02. Family B takes the maximum of the two for R03-shared. Each family uses $\alpha=0.025$. Every component must win in **6 of 6 seeds**. Six wins give $p=1/64=0.015625$ and five give $p=7/64=0.109375$. These tests condition on the common tree panel.
 
-`secondary.json` keeps the 21-pair P1, P2 per-question rescue minus newly induced errors over 15 rewrites, P3 high (7–8) versus low (4–5) tree effects, P4 H−A and (H−A)−(NH−N), and P6 JI versus JC and JF. For P5 define $G$ as mean J of N/NH/H/JI/MD minus mean J of A/JC/JF. Compare RoPE minus NoPE at matched depth. Report common failures, disagreement fraction $q$ and signed advantage among disagreements $r$. When $q=0$, $r$ is undefined. A floor on both sides limits mechanism claims.
+Use 20,000 paired bootstrap replicates. Independently resample entire seed blocks and entire trees within each height, with replacement. Reuse each draw across depths, encodings and formats. Report percentile 95% intervals. For simultaneous one-sided lower bounds, take the 97.5th percentile of the largest centered bootstrap error across the 43 margins in A or the 20 in B. Subtract this critical value from each observed margin in that family. A claim that every directed pair holds requires all lower bounds to be positive. A degenerate contrast cannot support that claim. Compute simultaneous bounds for the baseline gains separately. Treat bootstrap intervals and bounds as approximate with six independent seed blocks.
 
-P9 compares the H/JI/MD versus A/JC/JF gap at depth 2 versus depth 3. M01 compares MD minus each of H/JI/A/JC/JF across positional settings. Depth also changes parameter count. `curves.csv` keeps per-format scores, endpoint-conditioned diagnostics, final renamings and final model results. These diagnostics cannot rescue a failed primary test.
+### Secondary analyses
+
+- **Learning time.** Report B's initial and final $J$, the 32k and 64k scores and the normalized areas through those steps. B2 uses the second consecutive frame with $J\ge0.50$ as the attainment time. Repeat at 0.35. Right-censor non-events at 128k and report the censor count. At joint step $t$, the counts are $64t$ questions since branching and $64(24{,}000+t)$ including the parent. The 128k total-budget comparison uses the observed 104k joint frame and the normalized area through that frame.
+- **Depth contrasts.** Compare H−A at depths 2 and 3 within each encoding. P9 compares the mean of H, JI and MD against the mean of A, JC and JF at those depths. For $D_l=J_l(N)-J_l(H)$, inspect the RoPE change $D_6-D_4$ and its difference from the NoPE change. Only $D_4>0$ and $D_6<0$ indicate a reversal from N to H. Report paired intervals and the analogous B area contrasts. More layers also increase the parameter count.
+- **Representation diagnostics.** Retain P1's earlier 21 directions, P2's rescued and newly incorrect answers for the 15 rewrites, P3's high (7–8) versus low (4–5) trees, P4's H−A and (H−A)−(NH−N), and P6's JI versus JC and JF. For P5 compare RoPE and NoPE at matched depth using mean $J$ of N, NH, H, JI and MD minus that of A, JC and JF. Report common failures and disagreement rates. The net advantage conditional on disagreement is undefined when the models always agree. M01 compares MD's relative position under the two encodings. Report gains over the four baseline rules separately.
+- **Matched controls.** On eight-query development views, distinguish all-eight-correct rates, Cross and Boundary group accuracy, and paired outcomes when only source or target changes. These diagnostics have different denominators from the four-query independent panel.
 
 ## RQ3 · Accuracy and inference cost
 

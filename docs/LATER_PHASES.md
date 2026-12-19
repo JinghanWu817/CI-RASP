@@ -1,7 +1,5 @@
 # After RQ2
 
-The [frozen RQ2 command](../CODEX_HANDOFF.md) owns development, conditional A/B training and independent scoring. A `REVIEW` or `STOPPED` result needs investigation before any new study. The `COMPLETE` archive closes RQ2 for analysis.
+The frozen `rq2-v3.0.0` controller covers shared name binding, joint training, independent scoring and the aggregate archive. Each of its 48 parents starts from random initialization. Earlier W/V weights and scores stay with their original version. All 240 joint trajectories enter the [analysis](PROTOCOL.md). Follow the [lab handoff](../CODEX_HANDOFF.md) for verification, resumption and private delivery.
 
-Keep `rq2-dev`, `rq2-main` and `rq2-score` on the lab host. The independent scoring receipt in `rq2-score/complete.json` records the parent training receipt and the hashes of the independent scores and shape registry.
-
-RQ3, any optional order-loss ablation and additional training require separate instructions. The [RQ3 plan](LLM.md) describes proposed models and metrics. `./lab rq3 plan` is a local inventory and makes no requests.
+Keep the complete working directory for reproducibility. RQ3 is a separate proposal. The [LLM plan](LLM.md) covers accuracy and inference cost. Running `./lab rq3 plan` inspects local settings without generating a panel or querying a model.

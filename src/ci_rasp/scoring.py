@@ -92,25 +92,6 @@ def learning(curve, limit=128000, threshold=0.5):
     return dict(auc=auc / limit, restricted_examples=(step or limit) * 64, censored=step is None)
 
 
-def gate(records, fmt="mix"):
-    """Consecutive full-panel decisions. Thresholds refer to rates before rounding."""
-    need = set(FORMATS) if fmt == "mix" else {fmt}
-    if not need <= set(FORMATS):
-        raise ValueError("Unknown format")
-    prior = False
-    for t in range(1000, 24001, 1000):
-        if t not in records:
-            raise ValueError("Missing full gate frame")
-        rates = records[t]
-        if set(rates) != need or not all(0 <= v <= 1 for v in rates.values()):
-            raise ValueError("Incomplete gate")
-        good = min(rates.values()) >= 0.95
-        if prior and good:
-            return t, "PASS"
-        prior = good
-    return 24000, "BELOW_GATE_24K"
-
-
 def paired_sign_p(effects):
     vals = list(effects)
     if not vals or not all(map(isfinite, vals)):
@@ -119,39 +100,10 @@ def paired_sign_p(effects):
     return sum(comb(len(vals), k) for k in range(wins, len(vals) + 1)) / 2 ** len(vals)
 
 
-def choose_warm(candidates):
-    """Paired W blocks. Each wd maps (cell,block) to (step, status, final min rate)."""
-    cells = {(l, pe, "mix") for l in (2, 3, 4, 6) for pe in ("rope", "nope")}
-    cells.update((4, "rope", s) for s in FORMATS)
-    expected = {(c, i) for c in cells for i in range(4)}
-    if set(candidates) != {0.1, 0.3}:
-        raise ValueError("Need both global settings")
-    ranks = {}
-    for wd, results in candidates.items():
-        if set(results) != expected:
-            raise ValueError("Unpaired or incomplete W")
-        counts = {c: 0 for c in cells}
-        for (c, _), (step, status, rate) in results.items():
-            if step not in range(2000, 24001, 1000) or not 0 <= rate <= 1:
-                raise ValueError("Bad warm record")
-            if status == "PASS" and rate >= 0.95:
-                counts[c] += 1
-            elif not (status == "BELOW_GATE_24K" and step == 24000):
-                raise ValueError("Invalid pass or incomplete training")
-        if min(counts.values()) >= 3 and sum(counts.values()) >= 60:
-            ranks[wd] = (
-                sum(counts.values()),
-                min(z[2] for z in results.values()),
-                -sum(z[0] for z in results.values()),
-                -wd,
-            )
-    return max(ranks, key=ranks.get) if ranks else None
-
-
 def stability(series, limit, spacing):
     """Window drift of a single trajectory on a 0..1 scale, point estimates only."""
     if limit not in (64000, 128000) or spacing not in (2000, 4000):
-        raise ValueError("Unsupported V grid")
+        raise ValueError("Unsupported diagnostics grid")
 
     def window(end):
         vals = [series[t] for t in range(end - 16000 + spacing, end + 1, spacing)]

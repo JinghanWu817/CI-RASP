@@ -32,9 +32,9 @@ The model reads the full tree before each question. Is `v42` a subclass of `v03`
   - v11</pre></td></tr>
 </table>
 
-## Frozen RQ2 protocol · rq2-v2.0.0
+## RQ2 · shared name binding · rq2-v3.0.0
 
-**The current lab run ends at W/V review.** Use the [development-only handoff](CODEX_HANDOFF.md). It covers host checks, four GPU checks, development data generation and the W/V gates. Formal training and independent testing require separate authorization after review. The historical release [rq2-v1.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v1.0.0) preserves the previous protocol.
+**Frozen release for the full four-GPU RQ2 study.** Follow the [lab handoff](CODEX_HANDOFF.md) to run the complete study after authorization. The independent panel opens only after all training artifacts pass verification. RQ3 stays disabled. The previous frozen versions remain available at [rq2-v2.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v2.0.0) and [rq2-v1.0.0](https://github.com/JinghanWu817/CI-RASP/tree/rq2-v1.0.0). Each version has its own handoff and workspace.
 
 ## Quick start
 
@@ -63,26 +63,19 @@ Use `PYTHON=/path/to/python` to select an interpreter. These inspection commands
 |---|---|---|
 | RQ1 | Which structural cues simplify an ancestor query? | [Reference algorithms](src/ci_rasp/rq1.py) · [28 format pairs](src/ci_rasp/directions.csv) |
 | RQ2a | Train on all eight formats together. At fixed weights, compare how often each format gets all four questions right. Repeat across depths and positional encodings. | [Model](src/ci_rasp/rq2/network.py) · [Training](src/ci_rasp/rq2/worker.py) |
-| RQ2b | Train each format separately with a common binding budget τ and 128k joint updates. Compare learning curves and time to threshold. | [Matrix](src/ci_rasp/matrix.py) · [Analysis](src/ci_rasp/analysis.py) |
-| RQ2c · optional | Split one mixed warm-up into eight separate learners per seed. Compare the format ordering with RQ2b in six paired blocks. | [Paired diagnostics](src/ci_rasp/rq2/costs.py) |
+| RQ2b | Start eight learners from the same RoPE weights, then train each on one format. Compare learning curves and time to threshold. | [Matrix](src/ci_rasp/matrix.py) · [Analysis](src/ci_rasp/analysis.py) |
 | RQ3 | Measure accuracy and inference cost on local LLMs. Test transfer to public graph benchmarks separately. | [Prompt](configs/rq3_prompt.json) · [Models](configs/rq3_matrix.json) · [Adapters](src/ci_rasp/rq3/public.py) |
 
-## RQ2 workflow
+## How RQ2 fits together
 
-W selects a single binding weight decay and duration τ. V checks the selection on fresh seeds and disjoint development groups. Neither phase uses format rankings to decide whether to proceed. Even after a successful V, the lab pauses for a human decision about C before formal training.
+We use seeds 0–5 and depths 2, 3, 4 and 6. Each parent learns to locate the two query names across all eight formats. This stage gives no ancestry labels. RQ2b measures how quickly the model learns ancestry **after** that common exposure.
 
-```mermaid
-flowchart LR
-    R[Frozen release and preflight] --> W[W · select wd and τ]
-    W -->|qualified| V[V · independent checks]
-    W -->|no window| X[Return diagnostics]
-    V -->|failed| X
-    V -->|passed| D[Stop for review and separate authorization]
-    D -->|omit| A[A and B · 320 models]
-    D -->|include| C[A and B plus 6 parents and 48 branches]
-    A --> T[Verify all training artifacts]
-    C --> T
-    T --> S[Independent scoring · 640 trees]
-```
+| Stage | Copies per seed and depth | Total | Updates each |
+|---|---|---:|---:|
+| P · mixed binding | One RoPE and one NoPE parent | 48 | 24,000 |
+| A · mixed ancestry | One child per parent | 48 | 128,000 |
+| B · single-format ancestry | Eight children of the RoPE parent | 192 | 128,000 |
 
-W uses seeds 100–103 and V uses 200–201. A and B share block seeds 0–19. C uses the first six. The [protocol](docs/PROTOCOL.md) describes how the controls differ and why equal training budgets need a separate audit of name binding. The [lab handoff](CODEX_HANDOFF.md) lists offline checks and the review steps. RQ3 remains a separate proposal.
+The [controller](src/ci_rasp/formal.py) is designed for four RTX 6000 Ada cards or four RTX A6000 cards on one host. With explicit RQ2 approval it checks the environment, prepares the banks, runs P followed by A and B, verifies all checkpoints, scores the independent panel and builds a results archive. Binding quality is recorded for every parent. All six seeds stay in the primary analysis.
+
+See the [protocol](docs/PROTOCOL.md) for the predictions and the [training guide](docs/TRAINING.md) for schedules and diagnostics. RQ3 has its own plan and is outside this run.

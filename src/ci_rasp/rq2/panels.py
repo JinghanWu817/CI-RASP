@@ -1,4 +1,4 @@
-"""Split existing matched views into disjoint selection and validation panels."""
+"""Preserve the original group split and draw a matched training probe."""
 
 from collections import defaultdict
 from itertools import groupby

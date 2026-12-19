@@ -18,39 +18,42 @@ def test_example_and_symbolic_design():
     d = demo()
     assert d["example_queries_checked"] == 240
     assert d["directions"] == dict(RoPE=20, NoPE=23, v2=21)
-    assert [v["tasks"] for v in matrix.describe().values()] == [128, 32, 160, 160, 40]
+    assert [v["tasks"] for v in matrix.describe().values()] == [48, 48, 192]
     assert len(scoring.frames()) == 68
     assert scoring.frames()[-1] == policy.study()["single_steps"] == 128000
     assert scoring.frames()[:36] == scoring.frames(64000)
 
 
 def test_128k_queues_and_scoring_schedule():
-    jobs = list(matrix.jobs("V", 0.1))
-    queues = study._queues(jobs, range(4))
-    assert sorted(j["id"] for q in queues for j in q) == sorted(j["id"] for j in jobs)
-    for q in queues:
-        assert sorted(j["depth"] for j in q if j["fmt"] == "mix") == [2, 3, 4, 6]
-        assert sum(j["fmt"] != "mix" for j in q) == 4
-    assert all(j["warm_steps"] == 24000 and j["joint_steps"] == 128000 for j in jobs)
-    totals = {k: v["joint_updates"] for k, v in matrix.describe().items()}
-    assert totals == dict(W=0, V=4096000, A=20480000, B=20480000, O=5120000)
-    grid = list(matrix.jobs("B", 0.1))
-    evaluation._check_schedule("B", grid)
-    grid[0]["joint_steps"] = 64000
-    with pytest.raises(ValueError, match="budgets"):
-        evaluation._check_schedule("B", grid)
+    tasks = [j for stage in matrix.STAGES for j in matrix.jobs(stage)]
+    assert len(tasks) == len({j["id"] for j in tasks}) == 288
+    assert sum(j["warm_steps"] for j in tasks) == 1152000
+    assert sum(j["joint_steps"] for j in tasks) == 30720000
+    assert sum(len(evaluation._grid(j)) for j in tasks if j["phase"] != "P") == 13488
+    assert all(j["tau"] == 24000 and j["wd"] == 0.3 for j in tasks)
+    assert all(
+        j["mode"] == "fork" and not j["warm_steps"] and j["joint_steps"] == 128000
+        for j in tasks
+        if j["phase"] != "P"
+    )
+    assert study.priority(tasks[-8]) > 0
 
 
 def test_block_seeds_are_paired_across_conditions():
-    seeds = policy.study()["seeds"]
-    assert seeds["W"] == list(range(100, 104))
-    assert seeds["V"] == [200, 201]
-    assert seeds["formal"] == list(range(20))
-    for phase in ("W", "V", "A", "B", "O"):
-        expected = seeds[phase if phase in ("W", "V") else "formal"]
-        tasks = list(matrix.jobs(phase, wd=None if phase == "W" else 0.1))
-        for block, seed in enumerate(expected):
-            assert {j["seed"] for j in tasks if j["block"] == block} == {seed}
+    from collections import Counter
+
+    assert policy.study()["seeds"]["formal"] == list(range(6))
+    parents = {matrix.parent_key(p): (p, fingerprint(p)) for p in matrix.jobs("P")}
+    assert len(parents) == 48
+    a, b = [matrix.assigned(s, "hash", "release", parents) for s in ("A", "B")]
+    assert all(j["seed"] == j["block"] and j["pe"] == "rope" for j in b)
+    assert len(evaluation._ordered(a + b)) == 240
+    n = Counter(j["parent_id"] for j in a + b)
+    assert Counter(n.values()) == {9: 24, 1: 24}
+    assert {j["depth"] for j in b} == {2, 3, 4, 6}
+    b[-1]["joint_steps"] = 64000
+    with pytest.raises(ValueError):
+        evaluation._ordered(a + b)
 
 
 def test_seed_validation(tmp_path, monkeypatch):
@@ -59,8 +62,8 @@ def test_seed_validation(tmp_path, monkeypatch):
     monkeypatch.setattr(policy, "CONFIG", path)
     for change in (
         {"test_seed": cfg["seeds"]["data_seed"]},
-        {"V": [200]},
-        {"W": [0, 1, 2, 3]},
+        {"formal": [0] * 6},
+        {"formal": [0, 1]},
         {"bootstrap_seed": True},
         {"rq3_seed": "4000"},
     ):
@@ -83,21 +86,9 @@ def test_directions_undecided_and_sign():
         scoring.validate_rules(r)
 
 
-def test_gate_and_warm():
-    records = {k: {"N": 0.9} for k in range(1000, 24001, 1000)}
-    records[24000]["N"] = 0.99
-    assert scoring.gate(records, "N") == (24000, "BELOW_GATE_24K")
-    records[23000]["N"] = 0.95
-    assert scoring.gate(records, "N") == (24000, "PASS")
-    data = {
-        wd: {(c, b): (2000, "PASS", 0.99) for c in matrix.cells("W") for b in range(4)}
-        for wd in [0.1, 0.3]
-    }
-    assert scoring.choose_warm(data) == 0.1
-    for wd in data:
-        for k in list(data[wd])[:2]:
-            data[wd][k] = (24000, "BELOW_GATE_24K", 0.94)
-        assert scoring.choose_warm(data) == (0.3 if wd == 0.1 else None)
+def test_six_block_threshold():
+    assert scoring.paired_sign_p([1] * 6) == 1 / 64
+    assert scoring.paired_sign_p([1] * 5 + [0]) == 7 / 64
 
 
 def test_right_censor_and_stability():
@@ -127,64 +118,42 @@ def test_switches_and_approval(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
     locked.update(allow_training=True, allow_data_generation=True, frozen=False)
     x = tmp_path / "review.json"
-    a = dict(
-        approved=True,
-        stage="development",
-        release=policy.release_id(),
-        run_id="fixture",
-    )
-    write(x, a)
-    assert policy.require_approval(x, "development") == a
     with pytest.raises(PermissionError):
         policy.require_approval(x, "confirmation")
     locked.update(frozen=True, allow_test_access=True, allow_inference=True)
-    for phase in ("confirmation", "score", "rq3"):
-        record = dict(a, stage=phase, upstream="c" * 64)
-        if phase == "confirmation":
-            record.update(wd=0.1, ablation=False)
-        write(x, record)
-        assert policy.require_approval(x, phase) == record
-        write(x, dict(record, upstream="invalid"))
+    for stage in policy.FLAGS:
+        a = dict(approved=True, stage=stage, release=policy.release_id(), run_id="fixture")
+        if stage == "confirmation":
+            a.update(wd=0.3, tau=24000)
+        else:
+            a.update(upstream="c" * 64)
+        write(x, a)
+        assert policy.require_approval(x, stage) == a
+        write(x, dict(a, upstream="invalid", wd=0.1))
         with pytest.raises(ValueError):
-            policy.require_approval(x, phase)
-    write(x, dict(a, run_id="../escape"))
-    with pytest.raises(ValueError):
-        policy.require_approval(x, "development")
+            policy.require_approval(x, stage)
+        write(x, dict(a, run_id="../escape"))
+        with pytest.raises(ValueError):
+            policy.require_approval(x, stage)
 
 
 def test_receipts_and_bundle(tmp_path):
-    d = tmp_path / "dev"
-    write(d / "identity.json", {"stage": "development"})
-    paths = [
-        d / name
-        for name in [
-            "W-selection.json",
-            "V-review.json",
-            "warm.csv",
-            "controls.json",
-            "W-jobs.json",
-        ]
-    ]
+    d = tmp_path / "main"
+    write(d / "identity.json", {"stage": "confirmation"})
+    paths = [d / "warm.csv", d / "controls.json"]
     for p in paths:
         write(p, {})
-    identity(d / "identity.json", {"stage": "development"})
+    identity(d / "identity.json", {"stage": "confirmation"})
     study.complete(d, paths)
-    rec = study.upstream(d, "development")
+    rec = study.upstream(d, "confirmation")
     assert rec["identity"] == fingerprint(read(d / "identity.json"))
     z = tmp_path / "return.zip"
     main(["bundle", str(d), "--output", str(z)])
     with ZipFile(z) as f:
-        assert set(f.namelist()) == {
-            "warm.csv",
-            "controls.json",
-            "W-selection.json",
-            "V-review.json",
-            "SHA256SUMS",
-            "receipt.txt",
-        }
+        assert set(f.namelist()) == {"warm.csv", "controls.json", "SHA256SUMS", "receipt.txt"}
     write(paths[0], {"wrong": True})
     with pytest.raises(ValueError):
-        study.upstream(d, "development")
+        study.upstream(d, "confirmation")
     with pytest.raises(ValueError):
         verify(d, {"../return.zip": sha(z)})
 
@@ -203,51 +172,6 @@ def test_crossed_inference():
     boot = analysis.paired_draws([base, base], [4, 5, 6, 7, 8], 2, 50)
     np.testing.assert_allclose(*boot)
     json.dumps(rep, allow_nan=False)
-
-
-def test_score_integration_tiny_fixture(tmp_path):
-    # An algebraic output fixture only. No model, generated study panel or checkpoint.
-    views = [SimpleNamespace(y=(0, 1, 0, 1), levels=(h,)) for h in (4, 5, 6, 7, 8)]
-    cfg = policy.study()
-    cfg["blocks"].update(A=2, B=2)
-    cfg["analysis"]["bootstrap_draws"] = 80
-    jobs = [j for k in ("A", "B") for j in matrix.specs(k) if j["block"] < 2]
-    row = dict(
-        acc=1.0,
-        J=1.0,
-        bind=1.0,
-        tree_j=[1] * 5,
-        pred=[v.y for v in views],
-        endpoint_hits=[[[1, 1]] * 4] * 5,
-    )
-
-    def fake_read(path):
-        step = int(path.stem)
-        task = next(j for j in jobs if j["id"] == path.parent.name)
-        keys = ("main",) if step != task["joint_steps"] else ("main", "rename1", "rename2")
-        formats = scoring.FORMATS if task["phase"] == "A" else [task["fmt"]]
-        # Every B curve improves only after the old 64k endpoint.
-        stats = row
-        if task["phase"] == "B" and step <= 64000:
-            stats = dict(row, J=0.0, acc=0.0, tree_j=[0] * 5, pred=[(1, 0, 1, 0)] * 5)
-        return dict(panels={k: dict.fromkeys(formats, stats) for k in keys})
-
-    with (
-        patch.object(evaluation, "read", fake_read),
-        patch.object(evaluation, "study", lambda: cfg),
-    ):
-        reports = evaluation.summarize(tmp_path, jobs, views)
-    assert all(p.is_file() for p in reports)
-    primary = read(tmp_path / "summary/primary.json")
-    assert not primary["A"]["overall"] and primary["R03"]["point"]["ties"] == 20
-    secondary = read(tmp_path / "summary/secondary.json")
-    assert secondary["nope"]["depth"]["2"]["r"] is None
-    result = secondary["B2"][0]
-    assert result["early"] == result["midpoint_64k"]["auc"] == result["midpoint_64k"]["J"] == 0
-    assert result["midpoint_64k"]["censored"]
-    assert result["auc"] == pytest.approx(63 / 128)
-    assert result["restricted_examples"] == 68000 * 64
-    assert not result["censored"] and result["final"] == 1.0
 
 
 def test_matched_metrics_and_incomplete_blocks():

@@ -11,7 +11,6 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "configs" / "study.json"
 FLAGS = {
-    "development": ("allow_training", "allow_data_generation"),
     "confirmation": ("allow_training", "allow_data_generation"),
     "score": ("allow_test_access", "allow_data_generation"),
     "rq3": ("allow_test_access", "allow_data_generation", "allow_inference"),
@@ -21,11 +20,19 @@ FLAGS = {
 def study():
     config = json.loads(CONFIG.read_text(encoding="utf-8"))
     seeds = config["seeds"]
-    for phase, count in config["blocks"].items():
-        group = seeds[phase if phase in ("W", "V") else "formal"]
-        if not isinstance(group, list) or len(group) != count:
-            raise ValueError(f"Expected one seed per block in {phase}")
-    roots = seeds["W"] + seeds["V"] + seeds["formal"]
+    if (
+        config["blocks"] != {"P": 6, "A": 6, "B": 6}
+        or config["formal_stages"] != ["P", "A", "B"]
+        or config["grid"] != {"depths": [2, 3, 4, 6], "position": ["rope", "nope"]}
+        or config["warm_steps"] != 24000
+        or config["mixed_steps"] != 128000
+        or config["single_steps"] != 128000
+        or config["binding_design"]["wd"] != 0.3
+        or config["binding_design"]["mode"] != "shared-fixed"
+        or seeds["formal"] != list(range(6))
+    ):
+        raise ValueError("Unexpected shared-prefix matrix")
+    roots = list(seeds["formal"])
     roots += [
         seeds[k]
         for k in (
@@ -65,7 +72,7 @@ def require_approval(approval_path, stage):
     c = study()
     if any(c.get(flag) is not True for flag in FLAGS[stage]):
         raise PermissionError(f"{stage} disabled in reviewed study configuration")
-    if stage != "development" and c.get("frozen") is not True:
+    if c.get("frozen") is not True:
         raise PermissionError("Confirmation, scoring and LLM evaluation require a frozen release")
     if not approval_path:
         raise PermissionError("A separate phase approval is required")
@@ -83,12 +90,12 @@ def require_approval(approval_path, stage):
         r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,71}", rec["run_id"]
     ):
         raise ValueError("Missing or invalid run identifier")
-    if stage != "development" and not re.fullmatch("[a-f0-9]{64}", str(rec.get("upstream", ""))):
+    if stage != "confirmation" and not re.fullmatch("[a-f0-9]{64}", str(rec.get("upstream", ""))):
         raise ValueError("Supply the approved upstream receipt digest")
     if stage == "confirmation" and (
-        type(rec.get("ablation")) is not bool or rec.get("wd") not in c["grid"]["warm_wd"]
+        rec.get("wd") != c["binding_design"]["wd"] or rec.get("tau") != c["warm_steps"]
     ):
-        raise ValueError("Record both the W choice and the advance ablation decision")
+        raise ValueError("Confirmation requires the fixed mixed prefix")
     return rec
 
 

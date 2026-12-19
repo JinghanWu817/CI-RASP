@@ -51,7 +51,7 @@ def doctor(args):
 
 def plan(args):
     cfg = study()
-    roster = describe(("W", "V", "VP", "A", "B", "P", "C"))
+    roster = describe()
     display(
         dict(
             release=release_id(),
@@ -59,13 +59,19 @@ def plan(args):
             switches={k: v for k, v in cfg.items() if k.startswith("allow_") or k == "frozen"},
             rq1=demo()["directions"],
             rq2=roster,
-            automatic_stages=["W", "V-warm", "VP", "V-joint"] if cfg["frozen"] else [],
-            after_review=dict(omit=["A", "B", "score"], include=["A", "B", "P", "C", "score"]),
+            automatic_stages=[
+                "offline",
+                "gpu",
+                "banks",
+                "P",
+                "A+B",
+                "checkpoint-audit",
+                "score",
+                "archive",
+            ],
+            hardware=["4 x RTX 6000 Ada 48 GB", "4 x RTX A6000 48 GB"],
             binding=cfg["binding_design"],
-            optional_c=dict(
-                parents=roster["P"]["tasks"], branches=roster["C"]["tasks"], automatic=False
-            ),
-            promotion=cfg["promotion"],
+            snapshots=roster["A"]["tasks"] * 9 + roster["B"]["tasks"] * 68,
             planned_counts=cfg["data"],
             rq3_settings=len(read(ROOT / "configs/rq3_matrix.json")["models"]),
         )
@@ -78,13 +84,12 @@ def status(args):
         progress = root / "progress.json"
         data = read(progress) if progress.is_file() else {"phase": "start"}
         data["finished"] = {
-            name: len(list((root / folder / "runs").glob(name + "[0-9]*/done.json")))
-            for folder, phases in [("rq2-dev", ("W", "V", "VP")), ("rq2-main", "ABPC")]
-            for name in phases
+            name: len(list((root / "rq2-main/runs").glob(name + "[0-9]*/done.json")))
+            for name in ("P", "A", "B")
         }
-        data["finished"]["V-warm"] = len(
-            list((root / "rq2-dev/runs").glob("V[0-9]*/warm-done.json"))
-        )
+        from .rq2.diagnostics import estimate
+
+        data["timing"] = estimate(root / "rq2-main")
         data["scored_frames"] = sum(1 for _ in (root / "rq2-score/scores").glob("*/*.digest"))
         display(data)
         return
@@ -117,7 +122,6 @@ def bundle(args):
     root = args.source.resolve()
     stage = read(root / "identity.json")["stage"]
     allow = {
-        "development": ["W-selection.json", "V-review.json", "warm.csv", "controls.json"],
         "confirmation": ["warm.csv", "controls.json"],
         "score": [
             "summary/" + k for k in ["curves.csv", "README.md", "primary.json", "secondary.json"]
@@ -126,8 +130,6 @@ def bundle(args):
     if stage not in allow:
         raise ValueError("Bundle supports RQ2 only")
     receipt = upstream(root, stage)
-    if stage == "development" and "tau" in receipt:
-        allow[stage].append("V-warm.json")
     records = {k: receipt["files"][k] for k in allow[stage]}
     if args.output.resolve().is_relative_to(ROOT):
         raise ValueError("Place the return archive outside the source tree")
@@ -141,8 +143,6 @@ def bundle(args):
 
 def main(argv=None):
     from . import evaluation
-    from .study import train
-    from .round1 import launch
     from .formal import launch as launch_rq2
     from .rq3.cli import register
 
@@ -159,56 +159,20 @@ def main(argv=None):
         "rq1", help="Check eight representations on a hand-authored example"
     ).set_defaults(func=lambda a: display(demo()))
     full = subs.add_parser(
-        "rq2", help="Run approved W/V, review C, then train and score the chosen roster"
+        "rq2", help="Preflight, shared binding, mixed and single training, audit and score"
     )
     full.add_argument("--workdir", required=True, type=Path)
-    scope = full.add_mutually_exclusive_group(required=True)
-    scope.add_argument(
-        "--approve-development",
-        action="store_true",
-        help="Run preflight and W/V only. Return the review bundle and stop.",
-    )
-    scope.add_argument(
+    full.add_argument(
         "--approve-rq2",
         action="store_true",
-        help="Full RQ2 allocation, subject to the recorded W/V and C decisions",
-    )
-    full.add_argument(
-        "--c-decision",
-        choices=("include", "omit"),
-        help="Record the optional C choice after the W/V review",
+        required=True,
+        help="Approve the entire released RQ2 study, including independent evaluation",
     )
     full.set_defaults(func=launch_rq2)
-    first = subs.add_parser("round1", help="Development-only W/V without promotion")
-    first.add_argument("--workdir", required=True, type=Path)
-    first.add_argument(
-        "--approve-development",
-        required=True,
-        action="store_true",
-        help="Run only W and V, then stop",
-    )
-    first.set_defaults(func=launch)
-    for name, fn in [
-        ("run", train),
-        ("evaluate", evaluation.run),
-        ("llm-bank", evaluation.llm_bank),
-    ]:
-        p = subs.add_parser(
-            name,
-            help={
-                "run": "Legacy development entry (use rq2 for confirmation)",
-                "evaluate": "Legacy scoring entry (use rq2 for the frozen study)",
-                "llm-bank": "Prepare the isolated RQ3 tree panels",
-            }[name],
-        )
-        p.add_argument("--approval", type=Path, required=True)
-        p.add_argument("--workdir", type=Path, required=True)
-        p.add_argument("--source", type=Path, required=name != "run")
-        if name == "run":
-            p.add_argument("--stage", choices=["development", "confirmation"], required=True)
-        if name != "llm-bank":
-            p.add_argument("--gpus", type=int, choices=range(1, 5), default=4)
-        p.set_defaults(func=fn)
+    bank = subs.add_parser("llm-bank", help="Prepare the isolated RQ3 panels")
+    for option in ("--approval", "--workdir", "--source"):
+        bank.add_argument(option, type=Path, required=True)
+    bank.set_defaults(func=evaluation.llm_bank)
     for name, fn in [("status", status), ("bundle", bundle)]:
         p = subs.add_parser(
             name,
