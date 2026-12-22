@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+root="$(cd "$(dirname "$0")" && pwd)"
+cd "$root"
+export PYTHONPATH="$root:$root/src${PYTHONPATH:+:$PYTHONPATH}"
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 VLLM_NO_USAGE_STATS=1
+export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+if [[ -z "${PYTHON:-}" ]]; then
+    if [[ -n "${VIRTUAL_ENV:-}${CONDA_PREFIX:-}" ]]; then PYTHON=python
+    elif [[ -x "$root/.venv/bin/python" ]]; then PYTHON="$root/.venv/bin/python"
+    elif command -v python3.12 >/dev/null; then PYTHON=python3.12
+    else PYTHON=python3
+    fi
+fi
+if [[ "${1:-}" == check ]]; then
+  export CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+  exec "$PYTHON" -m pytest -q -p no:cacheprovider rq3/tests
+fi
+exec "$PYTHON" -m rq3 "$@"

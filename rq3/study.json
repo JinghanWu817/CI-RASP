@@ -1,0 +1,11 @@
+{
+  "seed": 4000,
+  "draws": 20000,
+  "rq2": "37e9d8b6585c2d524a67622f1f8fd1951443597bbdb3730da26c42f5f9a038fc",
+  "switches": {
+    "frozen": true,
+    "allow_data_generation": true,
+    "allow_test_access": true,
+    "allow_inference": true
+  }
+}

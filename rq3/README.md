@@ -1,0 +1,81 @@
+# RQ3 · Tree ancestry, accuracy and reasoning cost
+
+B1 冻结版 `rq3-frozen`。主问题是同一模型回答同一祖先问题时，RASP 选出的表示能否提高整树正确率，或在保持质量的同时节省推理用量。合成自然树用于主检验，NCBI Taxonomy 提供同任务的外部迁移。见[统计方案](PROTOCOL.md)、[运行说明](RUNTIME.md)和[附录证明](LAYOUTS.md)。
+
+仓库根目录的独立入口为 `./lab-rq3`。旧的 `./lab rq3` 属于 RQ2 发布包。发布版 [study.json](study.json) 的四个开关已开启。运行前用 `./lab-rq3 plan` 核对 `fingerprint` 与[固定指纹](rq3.sha256)。计划与单测只用 CPU，依赖 Python 3.11+、NumPy、SciPy 与 pytest。
+
+```sh
+./lab-rq3 plan
+./lab-rq3 check
+```
+
+## 一次交付
+
+实验室准备同型号四卡 RTX 6000 Ada 或 RTX A6000（每卡 48 GB）、至少 600 GB 可用的持久化目录，以及已获两款 Gemma 4 和 EXAONE 4.5 访问权的 `HF_TOKEN`。由实验室 Codex 按[交接单](CODEX_HANDOFF.md)准备环境、提交一次作业并交回 ZIP 和校验文件。获得本轮授权后，在仓库根目录执行一次以下命令。
+
+```sh
+./lab-rq3 run --workdir "$WORK" --approve-rq3
+```
+
+1. 预检当前 CUDA、卡型、UUID、vLLM 功能、仓库访问权和余量。控制器按[固定版本](upstream.json)下载八个模型和 NCBI 月档，并自动校验。
+2. 合成 smoke 通过后生成全部题单，自动做技术校准。校准对每个权重至多升档一次，八个权重全部通过后才进入正式评测。
+3. 评测结束自动出报告，回传 `rq3-COMPLETE.zip` 和 `.zip.sha256`。门禁失败时返回 `rq3-REVIEW.zip` 与校验。中断后复用原命令、原目录和同一环境，成功分片经过校验后直接复用。
+
+## 模型和请求量
+
+| 代号 | 本地检查点 | 模式 | 评测次数 |
+|---|---|---|---:|
+| gemma26 | [google/gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it) | off + on，主检验 | 41,600 |
+| granite8 | [ibm-granite/granite-4.2-8b](https://huggingface.co/ibm-granite/granite-4.2-8b) | off + on，完整复验 | 41,600 |
+| qwen36 | [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) | off + on，三家族复验 | 25,200 |
+| granite30 | [ibm-granite/granite-4.2-30b](https://huggingface.co/ibm-granite/granite-4.2-30b) | off | 9,600 |
+| glm47 | [zai-org/GLM-4.7-Flash](https://huggingface.co/zai-org/GLM-4.7-Flash) | off | 9,600 |
+| gemma31 | [google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it) | off | 9,600 |
+| qwen38 | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | off | 9,600 |
+| exaone45 | [LGAI-EXAONE/EXAONE-4.5-33B](https://huggingface.co/LGAI-EXAONE/EXAONE-4.5-33B) | off | 9,600 |
+
+| 评测面板 | 独立单位与配对 | 请求 |
+|---|---|---:|
+| natural | 250 树 × 4 问 × 8 格式 × 11 设置 | 88,000 |
+| paired | 50 块 × 4 问 × 8 格式 × 8 个 off | 12,800 |
+| extra | 950 树 × 4 问 × A/H × 3 个 on | 22,800 |
+| ncbi 匿名 | 100 树 × 4 问 × 8 格式 × 4 设置 | 12,800 |
+| ncbi 学名 | 同上 | 12,800 |
+| ncbi 同树置乱 | 100 树 × 4 问 × 8 格式 × 2 个 off | 6,400 |
+| ncbi 无树先验 | 100 树 × 4 问 × 2 个 off，每问一次 | 800 |
+
+满额评测 **156,400** 次，其中 on 为 **59,600** 次。首轮技术校准为 11 × 480 + 4 × 328 = **6,592** 次。合计 **162,992** 次，另计技术重试与升档复核。若历史排除造成外部样本收缩，以实际树数 n 计算评测 123,600 + 328n。校准树独立保留。
+
+## 输入和结果
+
+- [panels.py](panels.py) 构造高度 4–8 的 40 节点树。四问、八格式与全部模式共享树和端点。正文在知道查询之前就可序列化。[tokens.py](tokens.py) 用每个模型的原生聊天模板核对完整输入 ID、开闭位置、查询槽和 token 距离。
+- [ncbi.py](ncbi.py) 从本地[官方月档](https://ftp.ncbi.nlm.nih.gov/pub/taxonomy/taxdump_archive/taxdmp_2026-12-01.zip)重建完整子树，按[参考根清单](ncbi_roots.json)核对。学名只改变标识符，不改变节点、边、次序或标签。仓库只分发快照指纹、根清单和重建程序。下载包、实名题目与模型回执均存放在仓库外。
+- [analysis.py](analysis.py) 给出 H1 的 20 对整树净收益、H2-N 的高度差，以及 H4 的质量与成本联合判据。[natural.py](natural.py) 处理同高区间负担和重匹配。[external_stats.py](external_stats.py) 单列匿名迁移、学名交互、置乱、无树先验与词形诊断。所有分析先按同树配对。
+- [architecture.py](architecture.py) 处理附录的条件性检验。旧结构见证及其局部反例只用于证明测试。正式入口不导入布局、镜像匹配或局部探测模块。
+
+## 本地复核
+
+```sh
+export PYTHONPATH="$PWD:$PWD/src"
+python3.12 -B -m rq3.ncbi "$NCBI_ZIP" --verify
+python3.12 -B -m rq3.offline --index "$TOKENIZER_INDEX" --cache "$TOKENIZER_CACHE" \
+  --ncbi "$NCBI_ZIP" --out "$NEW_AUDIT_DIR" --jobs 6
+```
+
+真实分词验收额外需要 Transformers 与本地 fast tokenizer。索引逐模型给出 repo、revision 和 files 的 SHA-256，缓存层次为模型代号和对应 revision。离线验收使用独立种子 927151，加载[随仓库发布的历史树形摘要](EXCLUSIONS.md)，校准和评测之间做全局树形去重。仅写出聚合、长度分布和参考 TaxID，不写可执行的推理题单。其余六个权重只额外分词学名视图，不增加 NCBI 推理请求。正式准备时自动应用同一份排除表。
+
+## 分阶段维护入口
+
+日常交付只用上方的一键命令。单独排查某阶段时仍可用原有入口，各阶段分别读取仓库外的绝对工作目录和授权记录。入口形如 `./lab-rq3 <stage> --workdir "$WORK" --approval "$RECORD"`。每阶段结束即返回。
+
+| 阶段 | 额外输入 | 输出 |
+|---|---|---|
+| prepare | registry、exclusions 两个外部 JSON 路径和各自的 `_sha256`，另给 `ncbi_zip` 绝对路径 | 每设置题单、taxonomy.json、两份分布审计、support.json、input.json |
+| calibrate | manifest_sha256 | 每权重先 4,096，截断或 on 的 O 的 p99 超过 90% 时，同权重所有模式重走 8,192。最终答案可解析率须每设置 ≥95%、每格式 ≥90%。八个权重全部汇集后统一给出 PASS 或 REVIEW，输出 calibration.json |
+| evaluate | manifest_sha256、calibration_sha256 | 先 off 与 on 自然树，再计时补样和 NCBI，输出分片回执与 evaluation.json |
+| report | manifest_sha256、evaluation_sha256 | summary.md、results.json、report.json |
+
+- 公共字段由 [workflow.py](workflow.py) 校验，包含 `stage`、`study`、`workdir`、`approved`、`rq2_run_verified`、`license_reviewed`、`attention_masks_verified`。审核前要核对 RQ2 实际运行指纹和历史 Flash 排除表，检查各模型许可证与引擎实际掩码。
+- exclusions 对象需提供 `rq2` 和 `flash` 两个非空列表。正式控制器只读取经校验的 [exclusions.json](exclusions.json)，每个条目是无序树形规范码的 SHA-256。旧分阶段接口兼容 20/32 位规范码。
+- registry 以表中八个代号为键，每项含 `repo`、`revision`（完整提交）、`path`（绝对路径）、`sha256`（`workflow.snapshot` 的本地文件清单摘要）、`license`、`width`（单副本最大并发）。只加载本地快照，不启用动态远程代码。
+- 实机需要实验室验证兼容的 PyTorch、Transformers、tokenizers、vLLM、nvidia-ml-py 和 CUDA 环境。实际 revision、版本、字典覆盖、引擎回执、显存和吞吐须另行验收。离线通过不代表已在 GPU 上运行。
