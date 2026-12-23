@@ -1,12 +1,12 @@
 # RQ3 B1 lab handoff
 
-Use the `rq3-frozen` tag in a new checkout. The entry point for this study is `./lab-rq3`. Keep the earlier RQ2 checkout and workspace intact.
+Use the exact anonymous-download revision specified in the handoff, in a fresh checkout. The study protocol and all eight model revisions match `rq3-frozen`. The entry point for this study is `./lab-rq3`. Keep the earlier RQ2 checkout and workspace intact.
 
 ## What the lab supplies
 
 - One Linux node with four identical 48 GB NVIDIA RTX 6000 Ada GPUs or four identical 48 GB RTX A6000 GPUs. Allocate all four to one controller process.
 - A private, persistent directory with **at least 600 GB free** for the snapshots, taxonomy, requests and receipts. Pick a fresh absolute path outside the checkout. The controller checks the actual sizes of the remaining downloads and reserves 64 GiB for the run.
-- A read-only `HF_TOKEN` injected through the scheduler's secret store. The controller accepts `HUGGING_FACE_HUB_TOKEN` as a fallback. The account should already have access to [Gemma 4 26B](https://huggingface.co/google/gemma-4-26B-A4B-it), [Gemma 4 31B](https://huggingface.co/google/gemma-4-31B-it) and [EXAONE 4.5 33B](https://huggingface.co/LGAI-EXAONE/EXAONE-4.5-33B). Keep credentials out of chat, job scripts and logs.
+- Public Hugging Face downloads work without a token. Leave both `HF_TOKEN` and `HUGGING_FACE_HUB_TOKEN` unset for anonymous access. If needed, the scheduler can inject an authorized read-only token. The controller checks all eight repositories before downloading. A denial or rate limit stops the job. Check the cause before resuming with the same work path. Keep credentials out of chat, scripts and logs.
 
 The lab's Codex can prepare the environment, submit one job and return its two output files. No panel, weight or approval JSON needs to be supplied by the researcher.
 

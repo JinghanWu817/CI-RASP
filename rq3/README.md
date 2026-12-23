@@ -1,6 +1,6 @@
 # RQ3 · Tree ancestry, accuracy and reasoning cost
 
-B1 冻结版 `rq3-frozen`。主问题是同一模型回答同一祖先问题时，RASP 选出的表示能否提高整树正确率，或在保持质量的同时节省推理用量。合成自然树用于主检验，NCBI Taxonomy 提供同任务的外部迁移。见[统计方案](PROTOCOL.md)、[运行说明](RUNTIME.md)和[附录证明](LAYOUTS.md)。
+B1 匿名下载兼容版，沿用 `rq3-frozen` 的实验协议和所有模型版本。主问题是同一模型回答同一祖先问题时，RASP 选出的表示能否提高整树正确率，或在保持质量的同时节省推理用量。合成自然树用于主检验，NCBI Taxonomy 提供同任务的外部迁移。见[统计方案](PROTOCOL.md)、[运行说明](RUNTIME.md)和[附录证明](LAYOUTS.md)。
 
 仓库根目录的独立入口为 `./lab-rq3`。旧的 `./lab rq3` 属于 RQ2 发布包。发布版 [study.json](study.json) 的四个开关已开启。运行前用 `./lab-rq3 plan` 核对 `fingerprint` 与[固定指纹](rq3.sha256)。计划与单测只用 CPU，依赖 Python 3.11+、NumPy、SciPy 与 pytest。
 
@@ -11,7 +11,7 @@ B1 冻结版 `rq3-frozen`。主问题是同一模型回答同一祖先问题时�
 
 ## 一次交付
 
-实验室准备同型号四卡 RTX 6000 Ada 或 RTX A6000（每卡 48 GB）、至少 600 GB 可用的持久化目录，以及已获两款 Gemma 4 和 EXAONE 4.5 访问权的 `HF_TOKEN`。由实验室 Codex 按[交接单](CODEX_HANDOFF.md)准备环境、提交一次作业并交回 ZIP 和校验文件。获得本轮授权后，在仓库根目录执行一次以下命令。
+实验室准备同型号四卡 RTX 6000 Ada 或 RTX A6000（每卡 48 GB）和至少 600 GB 可用的持久化目录。未配置令牌时默认从 Hugging Face 匿名下载。若共享出口遇到限流，可在限制解除后续跑，或按需注入只读 `HF_TOKEN`。由实验室 Codex 按[交接单](CODEX_HANDOFF.md)准备环境、提交一次作业并交回 ZIP 和校验文件。获得本轮授权后，在仓库根目录执行一次以下命令。
 
 ```sh
 ./lab-rq3 run --workdir "$WORK" --approve-rq3

@@ -183,7 +183,8 @@ class Pipeline:
                     "reserve_bytes",
                     "language_model_only",
                     "driver",
-                    "gated_access",
+                    "hub_access",
+                    "hub_auth",
                 )
                 if k in env
             }

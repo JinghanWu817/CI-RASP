@@ -320,11 +320,30 @@ def test_interrupted_original_command_continues(case, phase):
         assert previous == case.launched
 
 
-def test_no_remote_work_on_missing_access(case, monkeypatch):
+def test_one_delivery_without_token(case, monkeypatch):
     monkeypatch.delenv("HF_TOKEN")
+    status, info = _invoke(case)
+    assert status["stage"] == "package"
+    assert info["preflight"]["hub_auth"] == "anonymous"
+    assert info["preflight"]["hub_access"] == dict.fromkeys(models.CHECKPOINTS, True)
+    assert len(workflow.load(case.work / "registry.json")) == 8
+    assert case.calls["smoke"] == 11
+
+
+def test_anonymous_denial_stops_before_download(case, monkeypatch):
+    monkeypatch.delenv("HF_TOKEN")
+    old = upstream._open
+
+    def blocked(url, *args):
+        if url.endswith("gemma-4-26B-A4B-it/auth-check"):
+            raise PermissionError()
+        return old(url, *args)
+
+    monkeypatch.setattr(upstream, "_open", blocked)
     status, _ = _invoke(case, 3)
-    assert status["failure"]["code"] == "HF_TOKEN_REQUIRED"
-    assert not case.urls and not (case.work / "registry.json").exists()
+    assert status["failure"]["code"] == "HF_ACCESS_GEMMA26"
+    assert all("/api/models/" in url for url, _ in case.urls)
+    assert not (case.work / "registry.json").exists() and not case.launched
 
 
 def test_frozen_run_requires_approval(tmp_path):

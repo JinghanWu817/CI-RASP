@@ -27,7 +27,6 @@ from . import ncbi, workflow
 from .models import CHECKPOINTS, HERE
 
 HUB = "https://huggingface.co"
-GATED = ("gemma26", "gemma31", "exaone45")
 INDEX = "model.safetensors.index.json"
 PROCESSORS = {
     "preprocessor_config.json",
@@ -129,8 +128,8 @@ def _hub_token():
 
 def _open(url, timeout, offset=0):
     req = Request(url, headers={"Accept-Encoding": "identity"})
-    if url.startswith(HUB + "/"):
-        req.add_unredirected_header("Authorization", "Bearer " + _hub_token())
+    if url.startswith(HUB + "/") and (token := _hub_token()):
+        req.add_unredirected_header("Authorization", "Bearer " + token)
     if offset:
         req.add_header("Range", f"bytes={offset}-")
     return build_opener(_SecureRedirect).open(req, timeout=timeout)
@@ -154,18 +153,18 @@ def _inventory(work, k, ref):
     alias = k.upper()
     repo, rev = ref["repo"], ref["revision"]
     prefix = f"{HUB}/api/models/{repo}"
-    if k in GATED:
-        try:
-            with _open(prefix + "/auth-check", 8) as r:
-                if r.status != 200:
-                    raise UpstreamError("HF_ACCESS_" + alias)
-        except HTTPError as e:
-            e.close()
-            raise UpstreamError(
-                ("HF_ACCESS_" if e.code in (401, 403, 404) else "HF_NETWORK_") + alias
-            ) from None
-        except Exception:
-            raise UpstreamError("HF_ACCESS_" + alias) from None
+    # The Hub checks repository access for both anonymous and authenticated clients.
+    try:
+        with _open(prefix + "/auth-check", 8) as r:
+            if r.status != 200:
+                raise UpstreamError("HF_ACCESS_" + alias)
+    except HTTPError as e:
+        e.close()
+        raise UpstreamError(
+            ("HF_ACCESS_" if e.code in (401, 403, 404) else "HF_NETWORK_") + alias
+        ) from None
+    except Exception:
+        raise UpstreamError("HF_ACCESS_" + alias) from None
     try:
         with _open(f"{prefix}/revision/{rev}?blobs=true", 10) as r:
             info = json.load(r)
@@ -217,8 +216,6 @@ def _inventory(work, k, ref):
 
 
 def _prepare(work):
-    if not _hub_token():
-        raise UpstreamError("HF_TOKEN_REQUIRED")
     refs = pins()
     with ThreadPoolExecutor(max_workers=8) as pool:
         inventory = dict(
@@ -259,7 +256,8 @@ def preflight(work, *, local=False):
     return dict(
         **hw,
         **storage,
-        gated_access={} if local else {k: True for k in GATED},
+        hub_access={} if local else dict.fromkeys(refs, True),
+        hub_auth="local" if local else ("token" if _hub_token() else "anonymous"),
         revisions={k: v["revision"] for k, v in refs.items()},
     )
 
@@ -349,7 +347,7 @@ def _model(k, ref, files):
 
 
 def download(work):
-    """Check all gated access and disk headroom before the first large file."""
+    """Check repository access and disk headroom before the first large file."""
     refs, inventory, archive, _ = _prepare(work)
     try:
         _fetch(archive)

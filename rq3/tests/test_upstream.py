@@ -58,8 +58,7 @@ def hub(monkeypatch):
         urls[f"{api}/revision/{rev}?blobs=true"] = json.dumps(
             dict(sha=rev, siblings=siblings)
         ).encode()
-        if k in u.GATED:
-            urls[api + "/auth-check"] = b"{}"
+        urls[api + "/auth-check"] = b"{}"
     urls[ncbi.URL] = b"tiny fixture"
 
     def open_fixture(url, timeout, offset=0):
@@ -85,14 +84,14 @@ def test_upstream_lock():
     assert {k: v["repo"] for k, v in refs.items()} == u.CHECKPOINTS
     assert len(refs) == 8
     assert len({v["revision"] for v in refs.values()}) == 8
-    assert {"gemma26", "gemma31", "exaone45"} == set(u.GATED)
 
 
 def test_fast_check_resume_and_complete_registry(tmp_path, hub, monkeypatch):
     urls, calls = hub
     check = u.preflight(tmp_path)
-    assert len(check["revisions"]) == 8 and len(check["gated_access"]) == 3
-    assert len(calls) == 11 and all("/api/models/" in url for url, _ in calls)
+    assert len(check["revisions"]) == 8 and check["hub_auth"] == "token"
+    assert check["hub_access"] == dict.fromkeys(u.CHECKPOINTS, True)
+    assert len(calls) == 16 and all("/api/models/" in url for url, _ in calls)
     assert "fake-private" not in json.dumps(check)
     ref = u.pins()["gemma26"]
     folder = tmp_path / "assets" / "gemma26" / ref["revision"]
@@ -109,7 +108,7 @@ def test_fast_check_resume_and_complete_registry(tmp_path, hub, monkeypatch):
     calls.clear()
     monkeypatch.setattr(u.shutil, "disk_usage", lambda _: NS(free=u.RESERVE))
     assert reg == u.download(tmp_path)
-    assert len(calls) == 11 and all("/api/models/" in url for url, _ in calls)
+    assert len(calls) == 16 and all("/api/models/" in url for url, _ in calls)
     (folder / "model-a.safetensors").write_bytes(b"tampered")
     with pytest.raises(u.UpstreamError, match="ASSET_CHECKSUM"):
         u.download(tmp_path)
@@ -119,7 +118,7 @@ def test_fast_check_resume_and_complete_registry(tmp_path, hub, monkeypatch):
     "case,code",
     [
         ("permission", "HF_ACCESS_EXAONE45"),
-        ("no_token", "HF_TOKEN_REQUIRED"),
+        ("anonymous_denied", "HF_ACCESS_GRANITE30"),
         ("revision", "HF_REVISION_GEMMA26"),
         ("storage", "DISK_SPACE"),
         ("missing_hash", "HF_INTEGRITY_GEMMA26"),
@@ -137,8 +136,16 @@ def test_pre_download_gate(tmp_path, hub, monkeypatch, case, code):
             return old(url, *args)
 
         monkeypatch.setattr(u, "_open", denied)
-    elif case == "no_token":
+    elif case == "anonymous_denied":
         monkeypatch.delenv("HF_TOKEN")
+        old = u._open
+
+        def blocked(url, *args):
+            if url.endswith("granite-4.2-30b/auth-check"):
+                raise u.HTTPError(url, 403, "denied", {}, io.BytesIO())
+            return old(url, *args)
+
+        monkeypatch.setattr(u, "_open", blocked)
     elif case == "storage":
         monkeypatch.setattr(u.shutil, "disk_usage", lambda _: NS(free=u.RESERVE))
     elif case == "symlink":
@@ -217,7 +224,7 @@ def test_completed_assets_preflight_uses_no_network_or_token(tmp_path, hub, monk
     _, calls = hub
     monkeypatch.delenv("HF_TOKEN")
     check = u.preflight(tmp_path, local=True)
-    assert check["gated_access"] == {} and check["download_bytes"] == 0
+    assert check["hub_auth"] == "local" and check["hub_access"] == {} and check["download_bytes"] == 0
     assert len(check["revisions"]) == 8
     monkeypatch.setattr(u.shutil, "disk_usage", lambda _: NS(free=0))
     with pytest.raises(u.UpstreamError, match="DISK_SPACE"):
@@ -244,6 +251,24 @@ def test_gated_http_response_has_no_implicit_grant_or_credential_leak(
         u.download(tmp_path)
     assert exc.value.code == str(exc.value) == code + "_GEMMA26"
     assert all("/api/models/" in url for url, _ in calls)
+
+
+@pytest.mark.parametrize("blank", [None, "   "])
+def test_anonymous_requests_omit_authorization_and_keep_ranges(monkeypatch, blank):
+    seen = []
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        if blank is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, blank)
+
+    def send(req, timeout):
+        seen.append((req.has_header("Authorization"), req.get_header("Range")))
+
+    monkeypatch.setattr(u, "build_opener", lambda *_: NS(open=send))
+    u._open(u.HUB + "/api/models/example/auth-check", 2)
+    u._open(u.HUB + "/example/resolve/rev/weights", 2, 128)
+    assert seen == [(False, None), (False, "bytes=128-")]
 
 
 def test_auth_header_never_sent_to_ncbi(monkeypatch):
