@@ -18,6 +18,7 @@ PROMPT = json.loads((ROOT / "configs/rq3_prompt.json").read_text())
 SEED = STUDY["seed"]
 OUTPUT_CAP = 32768
 DEADLINES = (4096, 8192, 16384, OUTPUT_CAP)
+GPU_COUNTS = (2, 3, 4)
 CHECKPOINTS = {
     "gemma26": "google/gemma-4-26B-A4B-it",
     "granite8": "ibm-granite/granite-4.2-8b",
@@ -49,6 +50,11 @@ class Setting:
     @property
     def tp(self):
         return 1 if self.key == "granite8" else 2
+
+    @property
+    def shards(self):
+        """Keep the rq3-32k request order, seeds and H4 pairing on every allocation."""
+        return 4 // self.tp
 
     @property
     def template(self):
@@ -109,6 +115,7 @@ def plan():
             test=sum(s.counts(False).values()),
             calibration=sum(s.counts(True).values()),
             tp=s.tp,
+            logical_shards=s.shards,
             checkpoint=CHECKPOINTS[s.key],
             panels=s.counts(False),
             calibration_panels=s.counts(True),
@@ -122,6 +129,15 @@ def plan():
     totals["total"] = sum(totals.values())
     return dict(
         design="B1",
+        gpu_layouts={
+            str(n): dict(
+                tp1_replicas=n,
+                tp2_replicas=n // 2,
+                smoke_replicas=sum(n // s.tp for s in SETTINGS.values()),
+                smoke_short_inputs=len(FORMATS) * sum(n // s.tp for s in SETTINGS.values()),
+            )
+            for n in GPU_COUNTS
+        },
         output_cap=OUTPUT_CAP,
         deadlines=list(DEADLINES),
         switches=STUDY["switches"],
@@ -344,8 +360,7 @@ def parse_stats(rows):
             all_invalid=bool(n and bad == n),
             missing=n - len(observed),
             missing_thought_count=sum(
-                r.get("setting", "").endswith("-on") and r.get("T") is None
-                for r in observed
+                r.get("setting", "").endswith("-on") and r.get("T") is None for r in observed
             ),
             unexpected=sum(r.get("channel") == "unexpected" for r in observed),
             truncated=sum(cuts.values()),

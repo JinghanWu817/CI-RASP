@@ -39,7 +39,7 @@ def _invoke(case, code=0):
     else:
         cli.main()
     assert all(x is True for x in models.STUDY["switches"].values())
-    outcome = {0: "COMPLETE", 3: "REVIEW", 130: "INTERRUPTED"}[code]
+    outcome = {0: "COMPLETE", 3: "REVIEW", 75: "INTERRUPTED", 130: "INTERRUPTED"}[code]
     path = case.work / f"rq3-{outcome}.zip"
     assert delivery.verify_package(path).is_file()
     with ZipFile(path) as archive:
@@ -143,7 +143,7 @@ def _prepare(folder, auth):
             inputs=workflow.sealed(folder, files, workflow.fingerprint()),
             models=workflow.load(auth["registry"]),
             sizes=sizes,
-            templates={k: "fixture" for k in models.CHECKPOINTS},
+            templates={k: engine.sha("fixture") for k in models.CHECKPOINTS},
             ncbi_trees=1,
             versions=workflow.versions(),
             exclusions=auth["exclusions_sha256"],
@@ -163,8 +163,15 @@ def case(tmp_path, monkeypatch, hub):
     monkeypatch.delenv("RQ2_WORKDIR", raising=False)
     monkeypatch.delenv("RQ3_ASSET_WORKDIR", raising=False)
     state = NS(work=work, calls=Counter(), launched=[], failure=None, urls=hub[1], fail_once=True)
+    state.devices = UUIDS[:]
+    state.dispatches = []
+    state.after_batch = None
     for mod in (controller, smoke):
-        monkeypatch.setattr(mod, "_hardware", lambda: (dict(family="Ada", cuda="12.9"), UUIDS))
+        monkeypatch.setattr(
+            mod, "_hardware", lambda: (dict(family="Ada", cuda="12.9"), state.devices[:])
+        )
+    mock_runtime = upstream._runtime
+    monkeypatch.setattr(upstream, "_runtime", lambda: dict(mock_runtime(), uuids=state.devices[:]))
     for mod in (controller, smoke, workflow):
         monkeypatch.setattr(mod, "versions", lambda: {"vllm": "0.20.0"})
     counts = models.Setting.counts
@@ -228,18 +235,56 @@ def case(tmp_path, monkeypatch, hub):
                         n = self.cap if state.failure == "truncated" else 128
                         out = NS(token_ids=[4] + [2] * (n - 1), finish_reason="length")
                 replies.append(NS(outputs=[out], prompt_token_ids=[4, 1, 0]))
+            if state.after_batch:
+                state.after_batch(rows)
             return replies
 
+    class Tracker:
+        event = NS(set=lambda: None)
+
+        def __init__(self, devices):
+            self.devices = devices
+
+    monkeypatch.setattr(controller, "PeakMemory", Tracker)
+    monkeypatch.setattr(controller, "configure_worker", lambda *_: None)
+    monkeypatch.setattr(controller, "local_tokenizer", lambda _: Codec())
+    monkeypatch.setattr(Codec, "get_chat_template", lambda _: "fixture", raising=False)
+
     def spawn(commands):
-        for folder, task, ids, file, i, n, model, cap, context, template in commands:
+        paused = False
+        used = set()
+        for (
+            folder,
+            task,
+            ids,
+            assignments,
+            slot,
+            limits,
+            model,
+            cap,
+            context,
+            template,
+        ) in commands:
             name, split, which = task
             assert cap == 32768 and context == 32768 + 3
             assert 0 < model["engine_width"] <= model["width"]
+            tp = models.SETTINGS[name].tp
+            assert ids == state.devices[slot * tp : (slot + 1) * tp] and len(ids) == tp
+            assert not used.intersection(ids)
+            used.update(ids)
+            state.dispatches.append((split, name, limits, slot, [i for i, _ in assignments]))
             if split == "test":
-                state.launched.append(file.name)
-            rows = controller.schedule(workflow.read_rows(folder / f"{split}-{name}.jsonl"), which)
-            part = engine.distribute(rows, n)[i]
-            engine.execute(part, file, Pipe(split, cap), width=16)
+                state.launched.extend(file.name for _, file in assignments)
+            monkeypatch.setattr(smoke, "_visible_uuids", lambda: ids)
+            monkeypatch.setattr(controller, "LocalEngine", lambda *_: Pipe(split, cap))
+            try:
+                controller._worker(
+                    folder, task, ids, assignments, slot, limits, model, cap, context, template
+                )
+            except SystemExit as exc:
+                assert exc.code == 75
+                paused = True
+        return paused
 
     monkeypatch.setattr(controller, "_spawn", spawn)
     write = controller._publish

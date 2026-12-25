@@ -268,12 +268,12 @@ def _authorize_auto():
         raise PermissionError("One-command RQ3 execution is disabled in this draft")
 
 
-def run_auto(work, models):
-    """Called by the authorized controller, using a dedicated resumable directory."""
+def run_auto(work, models, *, fixed_widths=None):
+    """Probe this allocation, preserving selected widths on subsequent allocations."""
     _authorize_auto()
     if not work.is_absolute() or work.is_symlink() or work.resolve().is_relative_to(ROOT):
         raise PermissionError("Use a private external smoke directory")
-    return _run(work, models, resume=True)
+    return _run(work, models, resume=True, fixed_widths=fixed_widths)
 
 
 def _positive(x):
@@ -353,15 +353,15 @@ def decision(report):
         return dict(decision="REVIEW", issues=["missing replica reports"])
     if (
         not isinstance(uuids, list)
-        or len(uuids) != 4
+        or len(uuids) not in (2, 3, 4)
         or not all(
             isinstance(u, str)
             and re.fullmatch(r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", u)
             for u in uuids
         )
-        or len(set(u.lower() for u in uuids)) != 4
+        or len(set(u.lower() for u in uuids)) != len(uuids)
     ):
-        issues.append("invalid four-card UUID mapping")
+        issues.append("invalid GPU UUID mapping")
         uuids = []
     hardware, snapshots = report.get("hardware"), report.get("snapshots")
     if not isinstance(hardware, dict) or hardware.get("family") not in ("Ada", "A6000"):
@@ -380,7 +380,7 @@ def decision(report):
     expected = set()
     for name, setting in SETTINGS.items():
         tp = setting.tp
-        for index in range(4 // tp):
+        for index in range(len(uuids) // tp):
             key = f"{name}-{index}.json"
             expected.add(key)
             row = replicas.get(key)
@@ -419,7 +419,7 @@ def _trial(folder, setting, uuids, model):
         return dict(row, receipt_sha256=signature)
 
     commands, rows = [], {}
-    for i in range(4 // tp):
+    for i in range(len(uuids) // tp):
         file = folder / f"{name}-{i}.json"
         if file.exists() or file.is_symlink():
             rows[file.name] = read(file, i)
@@ -438,8 +438,17 @@ def _trial(folder, setting, uuids, model):
     return None if any("failed_width" in row for row in rows.values()) else rows
 
 
-def _run(work, models, *, resume):
+def _run(work, models, *, resume, fixed_widths=None):
     check_registry(models)
+    if fixed_widths is not None and (
+        not isinstance(fixed_widths, dict)
+        or set(fixed_widths) != set(models)
+        or any(
+            type(width) is not int or width not in _widths(models[key]["width"])
+            for key, width in fixed_widths.items()
+        )
+    ):
+        raise IntegrityError("Invalid fixed engine concurrency")
     if any(
         work.resolve().is_relative_to(Path(model["path"]).resolve()) for model in models.values()
     ):
@@ -456,7 +465,12 @@ def _run(work, models, *, resume):
     )
     dest = work / "smoke.json"
     if resume and dest.exists():
-        return verified_report(work, identity)
+        report = verified_report(work, identity)
+        if report["uuids"] != uuids or (
+            fixed_widths is not None and report["effective_widths"] != fixed_widths
+        ):
+            raise IntegrityError("Smoke report belongs to a different allocation or width")
+        return report
 
     # A preemption can change the physical allocation. Never combine partial
     # evidence across UUID sets, model versions or concurrency limits.
@@ -470,7 +484,8 @@ def _run(work, models, *, resume):
     for key in CHECKPOINTS:
         model = models[key]
         modes = [s for s in SETTINGS.values() if s.key == key]
-        for width in _widths(model["width"]):
+        widths = (fixed_widths[key],) if fixed_widths is not None else _widths(model["width"])
+        for width in widths:
             folder = _trial_dir(attempt, model["width"], width)
             if folder.is_symlink():
                 raise IntegrityError("Unexpected smoke output link")
@@ -487,6 +502,8 @@ def _run(work, models, *, resume):
                 paths.extend(str((folder / f).relative_to(work)) for f in accepted)
                 break
         else:
+            if fixed_widths is not None:
+                raise RuntimeError(f"{key}: insufficient capacity at fixed engine width")
             raise RuntimeError(f"{key}: insufficient single-sequence capacity")
     report["files"] = sealed(work, paths, report["study"])
     report.update(decision(report))
@@ -495,7 +512,7 @@ def _run(work, models, *, resume):
 
 
 def verified_report(work, identity):
-    """Reconcile a resumable summary with the actual 26 per-replica files."""
+    """Reconcile a resumable summary with this allocation's physical replicas."""
     report = load(work / "smoke.json")
     if any(report.get(k) != v for k, v in identity.items()):
         raise IntegrityError("Smoke identity mismatch")
@@ -507,7 +524,9 @@ def verified_report(work, identity):
         if type(width) is not int or width not in _widths(initial):
             raise IntegrityError("Invalid smoke concurrency")
         folder = _trial_dir(prefix, initial, width)
-        paths.update(str(folder / f"{name}-{i}.json") for i in range(4 // setting.tp))
+        paths.update(
+            str(folder / f"{name}-{i}.json") for i in range(len(report["uuids"]) // setting.tp)
+        )
     verify(work, report["files"], identity["study"])
     if set(report["files"]["files"]) != paths:
         raise IntegrityError("Unexpected smoke file roster")

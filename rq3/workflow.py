@@ -18,6 +18,7 @@ from ci_rasp.rq3.prompts import digest as sha
 
 from .models import (
     CHECKPOINTS,
+    GPU_COUNTS,
     OUTPUT_CAP,
     HERE,
     PROMPT,
@@ -161,11 +162,11 @@ def device_family(devices):
         "NVIDIA RTX A6000": "A6000",
     }
     if (
-        len(devices) != 4
+        len(devices) not in GPU_COUNTS
         or len(set(name for name, _ in devices)) != 1
         or any(name not in tags or not 45000 <= mib <= 50500 for name, mib in devices)
     ):
-        raise ValueError("Expected four identical 48 GB RTX 6000 Ada or RTX A6000 GPUs")
+        raise ValueError("Expected 2, 3 or 4 identical 48 GB RTX 6000 Ada or RTX A6000 GPUs")
     return tags[devices[0][0]]
 
 
@@ -268,7 +269,7 @@ def local_tokenizer(path):
 
 
 def first_format(batch, replicas, seed):
-    """Alternate within each replica's queue, balancing 19 A-first and 19 H-first."""
+    """Alternate within each logical queue, balancing 19 A-first and 19 H-first."""
     if not 1 <= batch <= 38 or replicas not in (2, 4):
         raise ValueError("Unexpected H4 assignment")
     i = batch - 1
@@ -330,7 +331,7 @@ class Audit:
                 uid, seed = identity(row, s.name, self.root_seed)
                 item = dict(row, setting=s.name, id=uid, seed=seed, **self.one(row, s.name))
                 if row["panel"] == "extra":
-                    item["first"] = first_format(row["batch"], 4 // s.tp, self.root_seed)
+                    item["first"] = first_format(row["batch"], s.shards, self.root_seed)
                 expanded.append(item)
         annotate(expanded)
         return expanded
@@ -452,7 +453,7 @@ def validate_matrix(rows, cal, nt, root_seed=SEED):
                         len(batch) != 200
                         or len({r["block"] for r in batch}) != 25
                         or Counter(r["h"] for r in batch) != {h: 40 for h in range(4, 9)}
-                        or {r["first"] for r in batch} != {first_format(i, 4 // s.tp, root_seed)}
+                        or {r["first"] for r in batch} != {first_format(i, s.shards, root_seed)}
                     ):
                         raise ValueError("Unbalanced H4 timing pair")
 

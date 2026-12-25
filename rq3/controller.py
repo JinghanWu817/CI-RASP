@@ -14,6 +14,7 @@ import numpy as np
 
 from ci_rasp.rq3.prompts import canonical
 
+from . import scaling
 from .engine import LocalEngine, collect, distribute, execute, sha
 from .models import (
     CHECKPOINTS,
@@ -181,8 +182,13 @@ class PeakMemory:
 def configure_worker(index, tp):
     # Keep launcher selectors for CUDA. NVML separately receives the UUIDs
     # resolved from the parent's already remapped CUDA ordinals.
-    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3").split(",")
-    selectors = raw[index * tp : (index + 1) * tp]
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    indices = range(index * tp, (index + 1) * tp)
+    selectors = (
+        [str(i) for i in indices]
+        if mask is None
+        else mask.split(",")[indices.start : indices.stop]
+    )
     if len(selectors) != tp:
         raise ValueError("Incomplete CUDA allocation")
     os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(selectors)
@@ -191,21 +197,20 @@ def configure_worker(index, tp):
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
-def _worker(work, task, devices, file, index, count, model, cap, context, template):
+def _worker(work, task, devices, assignments, index, limits, model, cap, context, template):
     name, split, panels = task
     configure_worker(index, SETTINGS[name].tp)
+    from .smoke import _visible_uuids
+
     s = SETTINGS[name]
-    rows = distribute(schedule(read_rows(work / f"{split}-{name}.jsonl"), panels), count)[index]
-    if (
-        file.exists()
-        and not file.with_suffix(".pending").exists()
-        and not file.with_suffix(".invalid").exists()
-    ):
-        try:
-            collect(rows, [file])
-            return
-        except ValueError:
-            pass  # execute validates partial records before appending
+    parts = distribute(schedule(read_rows(work / f"{split}-{name}.jsonl"), panels), s.shards)
+    active, allocated = limits
+
+    def pause():
+        return scaling.target(work.parent, allocated) != active
+
+    if pause():
+        raise SystemExit(scaling.HANDOVER)
     tok = local_tokenizer(model["path"])
     if sha(tok.get_chat_template()) != template:
         raise ValueError("Changed chat template")
@@ -215,7 +220,12 @@ def _worker(work, task, devices, file, index, count, model, cap, context, templa
     )
     engine.monitor = tracker
     try:
-        execute(rows, file, engine, width=model["width"])
+        # Match smoke: let vLLM initialize CUDA before querying properties.
+        if _visible_uuids() != devices:
+            raise ValueError("Worker GPU order differs from preflight")
+        for logical, file in assignments:
+            if execute(parts[logical], file, engine, width=model["width"], pause=pause) is False:
+                raise SystemExit(scaling.HANDOVER)
     finally:
         tracker.event.set()
 
@@ -225,12 +235,14 @@ def _hardware():
 
     d = [torch.cuda.get_device_properties(i) for i in range(torch.cuda.device_count())]
     family = device_family([(x.name, x.total_memory // 2**20) for x in d])
-    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1,2,3").split(",")
-    if len(set(raw)) != 4 or len(raw) != 4:
-        raise ValueError("Expected a four-GPU allocation")
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is not None:
+        raw = [entry.strip() for entry in mask.split(",")]
+        if "" in raw or len(raw) != len(d) or len(set(raw)) != len(d):
+            raise ValueError("CUDA visibility does not match the allocated device count")
     uuids = ["GPU-" + str(UUID(str(getattr(x, "uuid", "")).removeprefix("GPU-"))) for x in d]
-    if len(set(uuids)) != 4:
-        raise ValueError("Cannot associate four CUDA cards with distinct NVML UUIDs")
+    if len(set(uuids)) != len(d):
+        raise ValueError("CUDA cards must have distinct NVML UUIDs")
     return dict(family=family, cuda=torch.version.cuda), uuids
 
 
@@ -249,6 +261,7 @@ class WorkerFailure(RuntimeError):
 
 def _spawn(commands, target=_worker):
     processes = []
+    paused = False
     try:
         for command in commands:
             p = mp.get_context("spawn").Process(target=target, args=command)
@@ -264,8 +277,11 @@ def _spawn(commands, target=_worker):
             for ready in wait(pending):
                 p, command = pending.pop(ready)
                 p.join()
-                if p.exitcode:
+                if p.exitcode == scaling.HANDOVER and target is _worker:
+                    paused = True  # Peers finish their current batch or whole A/H pair.
+                elif p.exitcode:
                     raise WorkerFailure(command, p.exitcode)
+        return paused
     finally:
         for p in processes:
             if p.is_alive():
@@ -279,20 +295,22 @@ def _inputs(work):
     return meta
 
 
-def run(work, *, calibration):
+def run(work, *, calibration, expected_uuids=None):
     import fcntl
 
     with (work / ".controller").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _run(work, calibration)
+        _run(work, calibration, expected_uuids)
 
 
-def _run(work, calibration):
+def _run(work, calibration, expected_uuids=None):
     meta = _inputs(work)
     check_registry(meta["models"])
     if versions() != meta["versions"]:
         raise ValueError("Runtime versions changed")
     device, ids = _hardware()
+    if expected_uuids is not None and ids != expected_uuids:
+        raise ValueError("Allocation changed after the synthetic check")
     split = "calibration" if calibration else "test"
     phase = "calibration" if calibration else "evaluation"
     dest = work / (phase + ".json")
@@ -315,7 +333,7 @@ def _run(work, calibration):
 
     def job(label, name, panels, cap):
         s = SETTINGS[name]
-        n = 4 // s.tp
+        n = s.shards
         files = [f"{phase}-{label}-{name}-{cap}-{i}.jsonl" for i in range(n)]
         # Calibrate with the same available context as all subsequent prompts.
         context = (
@@ -328,35 +346,51 @@ def _run(work, calibration):
         )
         model = meta["models"][s.key]
         task = (name, split, panels)
-        print(f"{phase} {label} {name} cap={cap} TP={s.tp} replicas={n}", flush=True)
         rows = schedule(read_rows(work / f"{split}-{name}.jsonl"), panels)
-        commands = []
-        # Do not start any process for a complete, verified shard on resumption.
-        for i, part in enumerate(distribute(rows, n)):
-            file = work / files[i]
-            if file.is_file() and not file.with_suffix(".pending").exists():
-                try:
-                    collect(part, [file])
-                except ValueError:
-                    pass  # A partial, possibly interrupted line is recovered under the shard lock.
-                else:
-                    continue
-            commands.append(
+        parts = distribute(rows, n)
+        while True:
+            # Each file always owns the same rows. Reassign only incomplete
+            # files, after every writer from the previous layout has exited.
+            pending = []
+            for i, part in enumerate(parts):
+                file = work / files[i]
+                if file.is_file() and not file.with_suffix(".pending").exists():
+                    try:
+                        collect(part, [file])
+                    except ValueError:
+                        pass  # execute validates the partial log under its writer lock.
+                    else:
+                        continue
+                pending.append((i, file))
+            if not pending:
+                break
+            cards = scaling.active(work.parent, len(ids))
+            slots = scaling.layout(cards, s.tp)
+            groups = defaultdict(list)
+            for i, file in pending:
+                groups[slots[i]].append((i, file))
+            commands = [
                 (
                     work,
                     task,
-                    ids[i * s.tp : (i + 1) * s.tp],
-                    file,
-                    i,
-                    n,
+                    ids[slot * s.tp : (slot + 1) * s.tp],
+                    shards,
+                    slot,
+                    (cards, len(ids)),
                     model,
                     cap,
                     context,
                     meta["templates"][s.key],
                 )
+                for slot, shards in groups.items()
+            ]
+            print(
+                f"{phase} {label} {name} cap={cap} TP={s.tp} GPUs={cards}/{len(ids)} "
+                f"replicas={len(commands)} pending_shards={len(pending)}/{n}",
+                flush=True,
             )
-        if commands:
-            _spawn(commands)
+            if not _spawn(commands):
+                break
         logs.extend(files)
         if Counter(r["panel"] for r in rows) != {
             p: s.counts(calibration, trees=meta["ncbi_trees"])[p] for p in panels

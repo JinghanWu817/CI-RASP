@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import controller, delivery, smoke, workflow
+from . import controller, delivery, scaling, smoke, workflow
 from .engine import sha
 from .models import HERE, ROOT, STUDY, OUTPUT_CAP, DEADLINES
 from .workflow import file_hash, load, save, verify
@@ -158,10 +158,10 @@ def _inputs(work, registry, exclusions, archive, folder):
     return data
 
 
-def _phase(folder, calibration, hardware):
+def _phase(folder, calibration, hardware, uuids):
     dest = folder / ("calibration.json" if calibration else "evaluation.json")
     if not dest.exists():
-        controller.run(folder, calibration=calibration)
+        controller.run(folder, calibration=calibration, expected_uuids=uuids)
     status = load(dest)
     src = file_hash(folder / "input.json")
     if not calibration:
@@ -227,8 +227,12 @@ class Pipeline:
                 _same(marker, dict(study=self.study, sha256=file_hash(output)))
         # A completed inference allocation can finish the CPU report offline.
         needs_gpu = not (folder / "evaluation.json").exists()
+        uuids = None
         if needs_gpu:
             env = upstream.preflight(work, local=registry.exists() or assets_root != work)
+            uuids = env["uuids"]
+            self.technical["allocated_gpus"] = len(uuids)
+            self.technical["initial_active_gpus"] = scaling.active(work, len(uuids))
             stable = {k: env[k] for k in ("family", "cuda", "versions")}
             _same(work / "environment.json", stable)
             self.technical["preflight"] = {
@@ -273,22 +277,47 @@ class Pipeline:
         reused = probe.exists()
         if not reused:
             smoke.run_auto(probe.parent, models)
-        report = smoke.verified_report(
-            probe.parent,
-            dict(
-                kind="synthetic",
-                study=self.study,
-                hardware=hardware,
-                versions=stable["versions"],
-                snapshots={k: r["sha256"] for k, r in models.items()},
-                widths={k: r["width"] for k, r in models.items()},
-            ),
+        identity = dict(
+            kind="synthetic",
+            study=self.study,
+            hardware=hardware,
+            versions=stable["versions"],
+            snapshots={k: r["sha256"] for k, r in models.items()},
+            widths={k: r["width"] for k, r in models.items()},
         )
+        report = smoke.verified_report(probe.parent, identity)
         gate = smoke.decision(report)
         self.technical["smoke"] = dict(**gate, replicas=delivery.smoke_summary(report))
         self.checked(probe, reused)
         if gate["decision"] != "PASS" or report["decision"] != "PASS":
             raise Review("smoke")
+
+        # Preserve the first grid and engine widths. A newly assigned GPU
+        # or a different TP pairing needs independent capacity evidence.
+        if needs_gpu and report["uuids"] != uuids:
+            allocation = probe.parent / ("allocation-" + sha(uuids))
+            widths = report["effective_widths"]
+            if allocation.is_symlink() or (allocation / "smoke.json").is_symlink():
+                raise ValueError("Unsafe allocation probe path")
+            if not (allocation / "smoke.json").exists():
+                self.event("rechecking-allocation")
+                smoke.run_auto(allocation, models, fixed_widths=widths)
+            report = smoke.verified_report(allocation, identity)
+            _same(
+                allocation / "verified.done",
+                dict(
+                    study=self.study,
+                    sha256=file_hash(allocation / "smoke.json"),
+                ),
+            )
+            gate = smoke.decision(report)
+            self.technical["smoke"] = dict(**gate, replicas=delivery.smoke_summary(report))
+            if report["effective_widths"] != widths:
+                raise ValueError("Reallocation changed engine concurrency")
+            if gate["decision"] != "PASS" or report["decision"] != "PASS":
+                raise Review("smoke")
+        if needs_gpu and report["uuids"] != uuids:
+            raise ValueError("Synthetic checks do not cover the assigned GPUs")
 
         execution = work / "execution.json"
         _same(
@@ -336,7 +365,7 @@ class Pipeline:
             self.start(stage)
             dest = folder / (name + ".json")
             reused = dest.exists()
-            result = _phase(folder, stage == "calibrate", hardware)
+            result = _phase(folder, stage == "calibrate", hardware, uuids)
             metrics = (
                 delivery.calibration_summary
                 if stage == "calibrate"
@@ -367,8 +396,13 @@ class Pipeline:
 
     def run(self):
         outcome, failure = "COMPLETE", None
+        handover = False
         try:
             self.process()
+        except scaling.AllocationNeeded as exc:
+            outcome, handover = "INTERRUPTED", True
+            self.event("handover")
+            self.technical["requested_gpus"] = exc.args[0]
         except Review:
             outcome = "REVIEW"
         except (Exception, KeyboardInterrupt) as exc:
@@ -403,7 +437,7 @@ class Pipeline:
         print(f"[RQ3] {archive} and {archive.name}.sha256", flush=True)
         if failure:
             print(f"[RQ3] {failure['code']} at {failure['where']}", flush=True)
-        return outcome
+        return "HANDOVER" if handover else outcome
 
 
 def _stop(*_):

@@ -187,7 +187,7 @@ def collect(rows, files):
     return scored
 
 
-def execute(rows, file, pipe, *, width):
+def execute(rows, file, pipe, *, width, pause=None):
     """One writer per shard. A killed writer may leave one uncommitted final line."""
     file = Path(file)
     expected = _expected(rows)
@@ -223,9 +223,7 @@ def execute(rows, file, pipe, *, width):
                         raise IntegrityError("Unrelated interrupted request")
                     if k not in done and entry["attempt"] == attempts[k] + 1:
                         append(
-                            dict(
-                                entry, wall=None, session=None, error="Interrupted", result=None
-                            )
+                            dict(entry, wall=None, session=None, error="Interrupted", result=None)
                         )
                 os.fsync(log.fileno())
                 attempts, done, _, _ = _read([file], expected)
@@ -236,6 +234,12 @@ def execute(rows, file, pipe, *, width):
 
         for group in units(rows, width):
             active = [r for r in group if r["id"] not in done]
+            # Keep both matched H4 calls on this engine. Never pause between
+            # retries or leave an in-flight journal for a planned handover.
+            head = group[0]
+            if active and pause and (head["panel"] != "extra" or head["fmt"] == head["first"]):
+                if pause():
+                    return False
             clean = len(active) == len(group) and all(not attempts[r["id"]] for r in active)
             while active:
                 inflight = [
@@ -376,9 +380,7 @@ class LocalEngine:
             if r["L"] + self.cap > self.context:
                 raise IntegrityError("Prompt leaves insufficient context for output")
             msg, body = messages(r)
-            ids, _ = encode(
-                self.tokenizer, msg, body, r, self.setting.template, match_only=True
-            )
+            ids, _ = encode(self.tokenizer, msg, body, r, self.setting.template, match_only=True)
             if len(ids) != r["L"] or sha(list(ids)) != r["ids_sha256"]:
                 raise IntegrityError("Tokenizer changed after audit")
             prompts.append({"prompt_token_ids": list(ids)})
