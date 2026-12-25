@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import controller, delivery, smoke, workflow
 from .engine import sha
-from .models import CHECKPOINTS, HERE, ROOT, SETTINGS, STUDY
+from .models import HERE, ROOT, STUDY, OUTPUT_CAP, DEADLINES
 from .workflow import file_hash, load, save, verify
 
 
@@ -40,6 +40,77 @@ def _same(path, value):
         save(path, value)
     elif load(path) != value:
         raise ValueError("Inconsistent checkpoint identity")
+
+
+def _assets_root(work):
+    """Bind optional read-only snapshot reuse before downloading or touching source files."""
+    old = os.environ.get("RQ3_ASSET_WORKDIR")
+    if not old:
+        return work
+    source = Path(old)
+    if (
+        not source.is_absolute()
+        or source.resolve() != source
+        or not source.is_dir()
+        or work.resolve().is_relative_to(source)
+        or source.is_relative_to(work.resolve())
+    ):
+        raise ValueError("Asset source and new workspace must be separate absolute directories")
+    return source
+
+
+def _reuse_registry(root):
+    from . import upstream
+
+    old = root / "registry.json"
+    marker = root / "download.done"
+    archive = upstream.ncbi_path(root)
+    if (
+        any(p.resolve() != p for p in (old, marker, archive, root / "run.json"))
+        or load(marker) != dict(study=load(root / "run.json")["study"], sha256=file_hash(old))
+        or file_hash(archive) != upstream.ncbi.SHA256[upstream.ncbi.SNAPSHOT]
+    ):
+        raise ValueError("Snapshot registry or NCBI archive changed")
+    models = load(old)
+    for k, pin in upstream.pins().items():
+        model = models[k]
+        path = root / "assets" / k / pin["revision"]
+        if (
+            model["path"] != str(path)
+            or path.resolve() != path
+            or model["revision"] != pin["revision"]
+            or model["repo"] != pin["repo"]
+            or model["width"] != (16 if k == "granite8" else 8)
+            or any(file_hash(path / n) != sha256 for n, sha256 in pin["files"].items())
+            or any(p.is_symlink() for p in path.rglob("*"))
+        ):
+            raise ValueError("Asset revision, path, width or pinned file changed")
+    # smoke.run_auto and workflow.prepare both hash every tensor before use.
+    return models
+
+
+def _compare_inputs(root, meta):
+    """Compare digests only. No old prompts, completions or decisions enter evaluation."""
+    path = root / "study" / "input.json"
+    marker = root / "prepare.done"
+    if marker.is_symlink() or path.is_symlink() or path.parent.is_symlink():
+        raise ValueError("Unverified earlier input metadata")
+    if not path.exists():
+        if marker.exists():
+            raise ValueError("Missing earlier input metadata")
+        return "unavailable"
+    if path.resolve() != path or load(root / "prepare.done") != dict(
+        study=load(root / "run.json")["study"], sha256=file_hash(path)
+    ):
+        raise ValueError("Unverified earlier input metadata")
+    original = load(path)
+    for key in ("sizes", "templates", "ncbi_trees", "exclusions"):
+        if original[key] != meta[key]:
+            raise ValueError("Input roster changed from the calibration workspace")
+    for key in meta["sizes"]:
+        if original["inputs"]["files"][key] != meta["inputs"]["files"][key]:
+            raise ValueError("Request IDs, order, seeds or tokenized inputs changed")
+    return "verified"
 
 
 def _error(exc):
@@ -99,21 +170,7 @@ def _phase(folder, calibration, hardware):
     if status["hardware"] != hardware:
         raise ValueError("Phase hardware mismatch")
     if calibration:
-        checks = status["weights"]
-        if set(checks) != set(CHECKPOINTS):
-            raise ValueError("Missing checkpoint decision")
-        for key, w in checks.items():
-            caps = {4096: {"4096"}, 8192: {"4096", "8192"}}
-            names = {s.name for s in SETTINGS.values() if s.key == key}
-            if (
-                set(w["rounds"]) != caps[w["cap"]]
-                or any(set(rows) != names for rows in w["rounds"].values())
-                or w["decision"] not in {"REVIEW", "PASS"}
-            ):
-                raise ValueError("Incomplete calibration rounds")
-        passed = all(w["decision"] == "PASS" for w in checks.values())
-        if status["decision"] != ("PASS" if passed else "REVIEW"):
-            raise ValueError("Inconsistent calibration gate")
+        controller.validate_calibration(status)
     elif status["decision"] != "COMPLETE" or set(status["weights"]) != {
         f"{label}/{name}" for label, tasks in controller.phases() for name in tasks
     }:
@@ -126,7 +183,7 @@ class Pipeline:
         self.work, self.study = work, study
         self.stage = "preflight"
         self.events = []
-        self.technical = {}
+        self.technical = dict(output_cap=OUTPUT_CAP, deadlines=list(DEADLINES))
         self.tick = time.monotonic()
 
     def event(self, verb):
@@ -141,15 +198,14 @@ class Pipeline:
 
     def checked(self, path, reused):
         # Anchor summaries separately from their sealed input/receipt lists.
-        _same(
-            self.work / (self.stage + ".done"), dict(study=self.study, sha256=file_hash(path))
-        )
+        _same(self.work / (self.stage + ".done"), dict(study=self.study, sha256=file_hash(path)))
         self.event("reused" if reused else "verified")
 
     def process(self):
         from . import upstream
 
         work = self.work
+        assets_root = _assets_root(work)
         folder = work / "study"
         registry = work / "registry.json"
         probe = work / "smoke" / "smoke.json"
@@ -172,7 +228,7 @@ class Pipeline:
         # A completed inference allocation can finish the CPU report offline.
         needs_gpu = not (folder / "evaluation.json").exists()
         if needs_gpu:
-            env = upstream.preflight(work, local=registry.exists())
+            env = upstream.preflight(work, local=registry.exists() or assets_root != work)
             stable = {k: env[k] for k in ("family", "cuda", "versions")}
             _same(work / "environment.json", stable)
             self.technical["preflight"] = {
@@ -197,9 +253,11 @@ class Pipeline:
         self.start("download")
         reused = registry.exists()
         try:
-            if not reused:
-                models = upstream.download(work)
-                save(registry, models)
+            if assets_root != work:
+                _same(registry, _reuse_registry(assets_root))
+                reused = True
+            elif not reused:
+                save(registry, upstream.download(work))
         finally:
             os.environ.pop("HF_TOKEN", None)
             os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
@@ -232,12 +290,33 @@ class Pipeline:
         if gate["decision"] != "PASS" or report["decision"] != "PASS":
             raise Review("smoke")
 
+        execution = work / "execution.json"
+        _same(
+            execution,
+            {k: dict(m, engine_width=report["effective_widths"][k]) for k, m in models.items()},
+        )
+        self.technical["engine_widths"] = report["effective_widths"]
         self.start("prepare")
         reused = folder.exists()
         meta = _inputs(
-            work, registry, HERE / "exclusions.json", upstream.ncbi_path(work), folder
+            work, execution, HERE / "exclusions.json", upstream.ncbi_path(assets_root), folder
         )
+        if assets_root != work:
+            self.technical["previous_input_digests"] = _compare_inputs(assets_root, meta)
         taxonomy = load(folder / "taxonomy.json")
+        for key in models:
+            peak = max(
+                v["max_length"]
+                for k, v in meta["sizes"].items()
+                if k.split("-", 1)[1].startswith(key + "-")
+            )
+            capacity = min(
+                r["context"]
+                for r in report["replicas"].values()
+                if r["name"].startswith(key + "-")
+            )
+            if peak + OUTPUT_CAP > capacity:
+                raise ValueError("Study inputs exceed verified synthetic capacity")
         self.technical["inputs"] = dict(
             trees=meta["ncbi_trees"],
             selected=taxonomy["selected"],
@@ -307,9 +386,7 @@ class Pipeline:
                 if self.stage == "smoke":
                     self.technical["replica_files"] = sum(1 for _ in folder.glob("*/*.json"))
                 else:
-                    self.technical["shard_files"] = sum(
-                        1 for _ in folder.glob(phase + "-*.jsonl")
-                    )
+                    self.technical["shard_files"] = sum(1 for _ in folder.glob(phase + "-*.jsonl"))
                     self.technical["pending_batches"] = sum(
                         1 for _ in folder.glob(phase + "-*.pending")
                     )
@@ -322,9 +399,7 @@ class Pipeline:
         )
         archive = delivery.package(self.work, status, self.technical, self.events)
         if outcome == "COMPLETE":
-            _same(
-                self.work / "complete.json", dict(study=self.study, sha256=file_hash(archive))
-            )
+            _same(self.work / "complete.json", dict(study=self.study, sha256=file_hash(archive)))
         print(f"[RQ3] {archive} and {archive.name}.sha256", flush=True)
         if failure:
             print(f"[RQ3] {failure['code']} at {failure['where']}", flush=True)
@@ -338,6 +413,7 @@ def _stop(*_):
 def run(work, *, approved):
     _authorize(work, approved)
     study = workflow.fingerprint()
+    assets = _assets_root(work)
     work = work.resolve()
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     if (work / ".rq3.lock").is_symlink():
@@ -347,7 +423,7 @@ def run(work, *, approved):
         identity = work / "run.json"
         if not identity.exists() and any(f.name != ".rq3.lock" for f in work.iterdir()):
             raise ValueError("Use a new directory or the original RQ3 workspace")
-        _same(identity, dict(study=study, workdir=str(work)))
+        _same(identity, dict(study=study, workdir=str(work), assets=str(assets.resolve())))
         if (work / "complete.json").exists():
             archive = work / "rq3-COMPLETE.zip"
             delivery.verify_package(archive)

@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_DEFLATED
 
-from .models import CHECKPOINTS, SETTINGS
+from .models import CHECKPOINTS, SETTINGS, OUTPUT_CAP, WARNING_CODES
 from .workflow import file_hash
 
 STAGES = (
@@ -39,12 +39,28 @@ METRICS = {
     "max_input",
     "verified_inputs",
     "missing_thought_count",
+    "unexpected",
     "language_model_only",
     "replica",
     "cap",
     "context",
     "load_peak_gib",
     "load_seconds",
+    "engine_width",
+    "output_cap",
+    "capacity_input",
+    "capacity_output",
+    "capacity_seconds",
+    "capacity_peak_gib",
+    "normal_stop",
+    "normal_stop_invalid",
+    "normal_stop_parse_rate",
+    "truncated_open",
+    "truncated_closed",
+    "truncated_unknown",
+    "truncated_off",
+    "repetition",
+    "all_invalid",
 }
 
 
@@ -59,13 +75,29 @@ def _metrics(record):
         }
 
     out = values(record)
+    out["warnings"] = sorted(set(record.get("warnings", ())) & set(WARNING_CODES))
     for key in ("tree", "prior"):
         if isinstance(record.get(key), dict):
             out[key] = values(record[key])
     out["by_format"] = {
         fmt: values(v) for fmt, v in record.get("by_format", {}).items() if fmt in FORMATS
     }
-    out["unexpected"] = int(record.get("channels", {}).get("unexpected", 0))
+    if "panels" in record:
+        out["panels"] = {
+            key: _metrics(group)
+            for key, group in record["panels"].items()
+            if key
+            in {
+                "natural",
+                "paired",
+                "extra",
+                "ncbi/anonymous",
+                "ncbi/scientific",
+                "ncbi/permuted",
+                "ncbi/prior",
+            }
+        }
+    out.setdefault("unexpected", int(record.get("channels", {}).get("unexpected", 0)))
     return out
 
 
@@ -84,11 +116,11 @@ def calibration_summary(doc):
             result[key] = dict(
                 passed=w["decision"] == "PASS",
                 cap=int(w["cap"]),
-                transitions=(["REPEAT_8192"] if w["cap"] == 8192 else []) + [w["decision"]],
+                transitions=[w["decision"]],
                 rounds={
                     cap: {k: _metrics(r) for k, r in table.items() if k in SETTINGS}
                     for cap, table in w["rounds"].items()
-                    if cap in ("4096", "8192")
+                    if cap == str(OUTPUT_CAP)
                 },
             )
     return result

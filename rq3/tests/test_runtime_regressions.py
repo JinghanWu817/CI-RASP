@@ -139,7 +139,7 @@ def test_qwen36_decoding_is_paired():
     assert (off["temperature"], off["top_p"], off["presence_penalty"]) == (1.0, 0.95, 1.5)
 
 
-def test_no_accuracy_tuning_but_unparseable_replies_cannot_pass():
+def test_parse_shortfalls_warn_but_uniformly_malformed_stops_require_review():
     class Bad:
         def decode(self, ids, **kwargs):
             return "Yes."
@@ -147,15 +147,16 @@ def test_no_accuracy_tuning_but_unparseable_replies_cannot_pass():
     key = "qwen38-off"
     row = models.parse(models.SETTINGS[key], Bad(), [55, 1], "stop", {1})
     bad = dict(row, missing=False, I=50, fmt="A")
-    assert models.decision({key: [bad] * 480}, 4096) == "REVIEW"
+    assert models.decision({key: [bad] * 480}, models.OUTPUT_CAP) == "REVIEW"
     good = dict(bad, label="Yes", invalid=False, correct=0)
-    assert models.decision({key: [good] * 480}, 4096) == "PASS"
-    assert models.decision({key: [good] * 95 + [bad] * 5}, 4096) == "PASS"
-    assert models.decision({key: [good] * 94 + [bad] * 6}, 4096) == "REVIEW"
+    assert models.decision({key: [good] * 480}, models.OUTPUT_CAP) == "PASS"
+    assert models.decision({key: [good] * 95 + [bad] * 5}, models.OUTPUT_CAP) == "PASS"
+    assert models.decision({key: [good] * 94 + [bad] * 6}, models.OUTPUT_CAP) == "PASS"
     rows = [dict(good, fmt="MD")] * 400 + [good] * 89 + [bad] * 11
-    assert models.decision({key: rows}, 4096) == "REVIEW"
+    assert models.decision({key: rows}, models.OUTPUT_CAP) == "PASS"
     info = ctl.technical(rows)
     assert info["invalid"] == 11 and info["by_format"]["A"]["parse_rate"] == 0.89
+    assert info["warnings"] == ["low_format_parse_rate"]
 
 
 def test_calibrate_all_despite_first_review():
@@ -318,10 +319,13 @@ def test_crash_midway_through_flushing_a_batch(tmp_path, monkeypatch):
 
 def test_synthetic_only_orchestration_with_fake_workers(monkeypatch, tmp_path):
     from rq3 import smoke
+    from rq3.tests.test_gates_new import fake_launch
 
     work = tmp_path / "synthetic"
     approval = tmp_path / "approval.json"
-    registry = {k: dict(path=str(tmp_path / k), sha256="fake") for k in models.CHECKPOINTS}
+    registry = {
+        k: dict(path=str(tmp_path / k), sha256="fake", width=8) for k in models.CHECKPOINTS
+    }
     auth = dict(
         approved=True,
         stage="smoke",
@@ -340,7 +344,7 @@ def test_synthetic_only_orchestration_with_fake_workers(monkeypatch, tmp_path):
         for dest, name, i, ids, model in commands:
             assert dest == work and len(ids) == models.SETTINGS[name].tp
             assert model == registry[models.SETTINGS[name].key]
-            smoke.save(dest / f"{name}-{i}.json", dict(synthetic=True))
+        fake_launch(commands, target)
 
     monkeypatch.setattr(smoke, "_hardware", lambda: ("mock", mock_ids))
     monkeypatch.setattr(smoke, "_spawn", mock_launch)

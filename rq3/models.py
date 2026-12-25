@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +16,8 @@ ROOT = HERE.parent
 STUDY = json.loads((HERE / "study.json").read_text())
 PROMPT = json.loads((ROOT / "configs/rq3_prompt.json").read_text())
 SEED = STUDY["seed"]
+OUTPUT_CAP = 32768
+DEADLINES = (4096, 8192, 16384, OUTPUT_CAP)
 CHECKPOINTS = {
     "gemma26": "google/gemma-4-26B-A4B-it",
     "granite8": "ibm-granite/granite-4.2-8b",
@@ -120,6 +122,8 @@ def plan():
     totals["total"] = sum(totals.values())
     return dict(
         design="B1",
+        output_cap=OUTPUT_CAP,
+        deadlines=list(DEADLINES),
         switches=STUDY["switches"],
         settings=counts,
         requests=totals,
@@ -167,7 +171,7 @@ def messages(row):
 G_START = "<|channel>thought\n"
 G_END = "<channel|>"
 
-# A conservative, English-language diagnostic for the tree-free baseline.
+# A conservative, English-language diagnostic for the final answer only.
 # E.g. a malformed "Yes." is not in itself evidence of a refusal.
 _ABSTENTION = re.compile(
     r"\b(?:i (?:do not|don't) know|(?:unable to|cannot|can't) "
@@ -209,7 +213,7 @@ def parse(setting, tokenizer, ids, finish, stop_ids):
     end = G_END if gemma else "</think>"
     markers = ("<think>", "</think>", "<|channel>", G_END)
     last = text
-    t = None
+    t = start = None
     state = "off"
     if setting.on:
         # Granite and Qwen put the opener in the prompt. Gemma generates its own header.
@@ -240,9 +244,9 @@ def parse(setting, tokenizer, ids, finish, stop_ids):
                     if e is not None and e >= start and decode(tokens[:e]) == before:
                         t = e - start
                         state = "counted" if t else "empty"
-                elif finish == "length":
+                elif finish in ("length", "repetition"):
                     t = len(tokens) - start
-                    state = "truncated_open"
+                    state = "truncated_open" if finish == "length" else "repetition_open"
     last = last.strip()
     label = last if finish == "stop" and last in PROMPT["labels"] else None
     if any(m in last for m in markers):
@@ -253,7 +257,7 @@ def parse(setting, tokenizer, ids, finish, stop_ids):
         invalid=label is None,
         refusal=bool(
             finish == "stop"
-            and state == "off"
+            and state in ("off", "empty", "counted")
             and label is None
             and _ABSTENTION.search(last.replace("’", "'"))
         ),
@@ -261,6 +265,7 @@ def parse(setting, tokenizer, ids, finish, stop_ids):
         finish=finish,
         O=len(ids),
         T=t,
+        thought_start=start if t else None,
         channel=state,
     )
 
@@ -282,23 +287,80 @@ def tokenizer_ids_for_marker(tokenizer, marker, tokens):
     return None
 
 
+def cap_state(row):
+    """Partition budget cuts using recorded channel boundaries, never generated text."""
+    if row.get("missing"):
+        return "missing"
+    if not row.get("truncated"):
+        return "stop"
+    channel = row.get("channel")
+    if channel == "off" or ("channel" not in row and row.get("setting", "").endswith("-off")):
+        return "off"
+    if row.get("T") is not None:
+        if channel == "truncated_open":
+            return "open"
+        if channel in ("empty", "counted"):
+            return "closed"
+    return "unknown"
+
+
+WARNING_CODES = frozenset(
+    {
+        "truncated",
+        "high_p99_O",
+        "low_tree_parse_rate",
+        "low_format_parse_rate",
+        "repetition",
+        "refusal",
+        "all_invalid",
+        "all_ordinary_stops_invalid",
+    }
+)
+
+
 def parse_stats(rows):
-    """Report overall, tree-only and prior rates without reading any answer key."""
+    """Describe scheduled and normally stopped answers separately, without an answer key."""
+
+    def invalid(r):
+        return bool(
+            r.get("invalid")
+            or r.get("truncated")
+            or r.get("finish") == "repetition"
+            or ("label" in r and r["label"] not in PROMPT["labels"])
+        )
 
     def describe(group):
         n = len(group)
-        invalid = sum(
-            bool(r.get("invalid") or ("label" in r and r["label"] not in PROMPT["labels"]))
-            for r in group
-            if not r["missing"]
-        )
-        missing = sum(r["missing"] for r in group)
+        observed = [r for r in group if not r["missing"]]
+        bad = sum(map(invalid, observed))
+        lengths = [r["O"] for r in observed if r.get("O") is not None]
+        cuts = Counter(cap_state(r) for r in observed if r["truncated"])
+        stops = [r for r in observed if r.get("finish") == "stop" and not r["truncated"]]
+        bad_stops = sum(map(invalid, stops))
+        refusals = sum(bool(r.get("refusal")) for r in stops)
         return dict(
             n=n,
-            invalid=invalid,
-            missing=missing,
-            truncated=sum(r["truncated"] for r in group),
-            parse_rate=(n - missing - invalid) / n if n else 0.0,
+            invalid=bad,
+            all_invalid=bool(n and bad == n),
+            missing=n - len(observed),
+            missing_thought_count=sum(
+                r.get("setting", "").endswith("-on") and r.get("T") is None
+                for r in observed
+            ),
+            unexpected=sum(r.get("channel") == "unexpected" for r in observed),
+            truncated=sum(cuts.values()),
+            truncated_open=cuts["open"],
+            truncated_closed=cuts["closed"],
+            truncated_off=cuts["off"],
+            truncated_unknown=cuts["unknown"],
+            parse_rate=(len(observed) - bad) / n if n else 0.0,
+            normal_stop=len(stops),
+            normal_stop_invalid=bad_stops,
+            normal_stop_parse_rate=(len(stops) - bad_stops) / len(stops) if stops else None,
+            repetition=sum(r.get("finish") == "repetition" for r in observed),
+            refusals=refusals,
+            refusal_rate=refusals / n if n else 0.0,
+            p99_O=float(np.quantile(lengths, 0.99)) if lengths else None,
         )
 
     groups = defaultdict(list)
@@ -311,50 +373,86 @@ def parse_stats(rows):
             tree.append(row)
             if fmt in FORMATS:
                 groups[fmt].append(row)
-    refusals = sum(
-        bool(r.get("refusal")) and not r["missing"] and not r["truncated"] for r in prior
-    )
-    return dict(
-        **describe(rows),
-        tree=describe(tree),
-        by_format={key: describe(g) for key, g in groups.items()},
-        prior=(
-            dict(**describe(prior), refusals=refusals, refusal_rate=refusals / len(prior))
-            if prior
-            else None
+    overall = describe(rows)
+    trees = describe(tree)
+    by_format = {key: describe(g) for key, g in groups.items()}
+    baseline = describe(prior) if prior else None
+    warnings = {
+        "truncated": overall["truncated"],
+        "high_p99_O": overall["p99_O"] is not None and overall["p99_O"] > 0.9 * OUTPUT_CAP,
+        "low_tree_parse_rate": trees["n"] and trees["parse_rate"] < 0.95,
+        "low_format_parse_rate": any(v["parse_rate"] < 0.90 for v in by_format.values()),
+        "repetition": overall["repetition"],
+        "refusal": overall["refusals"],
+        "all_invalid": any(g["all_invalid"] for g in (*by_format.values(), trees, baseline) if g),
+        "all_ordinary_stops_invalid": (
+            trees["normal_stop"] > trees["refusals"]
+            and trees["normal_stop_invalid"] == trees["normal_stop"]
         ),
+    }
+    return dict(
+        **overall,
+        tree=trees,
+        by_format=by_format,
+        prior=baseline,
+        warnings=[code for code, present in warnings.items() if present],
+    )
+
+
+def _intact(setting, row):
+    """Check the parser receipt, independent of model quality and the gold answer."""
+    finish = row.get("finish")
+    channel = row.get("channel")
+    o, t = row.get("O"), row.get("T")
+    if (
+        row.get("missing") is not False
+        or row.get("setting", setting.name) != setting.name
+        or row.get("fmt") not in (*FORMATS, "prior")
+        or (row["fmt"] == "prior" and "prior" not in setting.external_views())
+        or type(o) is not int
+        or not 0 <= o <= OUTPUT_CAP
+        or (finish == "length" and o != OUTPUT_CAP)
+        or finish not in ("stop", "length", "repetition")
+        or row.get("truncated") is not (finish == "length")
+        or "label" not in row
+        or row["label"] not in (*PROMPT["labels"], None)
+        or row.get("invalid") is not (row["label"] is None)
+        or (finish != "stop" and row["label"] is not None)
+    ):
+        return False
+    start = row.get("thought_start")
+    if not setting.on:
+        return channel == "off" and t is None and start is None
+    if type(t) is not int or not 0 <= t <= o:
+        return False
+    if "thought_start" in row:
+        if t and (type(start) is not int or not 0 <= start <= o - t):
+            return False
+        if not t and start is not None:
+            return False
+    return (
+        (channel == "empty" and t == 0)
+        or (channel == "counted" and t > 0)
+        or (channel == "truncated_open" and finish == "length")
+        or (channel == "repetition_open" and finish == "repetition")
     )
 
 
 def decision(by_setting, cap):
-    """Calibration uses technical outcomes only. One output budget per checkpoint."""
+    """One fixed-cap calibration. Low validity and budget exhaustion are diagnostics."""
+    if cap != OUTPUT_CAP or not by_setting or not set(by_setting) <= SETTINGS.keys():
+        return "REVIEW"
     keys = {SETTINGS[name].key for name in by_setting}
     if len(keys) != 1 or set(by_setting) != {s.name for s in SETTINGS.values() if s.key in keys}:
         return "REVIEW"
-    if any(not rows or any(r["missing"] for r in rows) for rows in by_setting.values()):
-        return "REVIEW"
-    if any(
-        any(r["truncated"] for r in rows)
-        or (SETTINGS[name].on and np.quantile([r["O"] for r in rows], 0.99) > 0.9 * cap)
-        for name, rows in by_setting.items()
-    ):
-        return "REPEAT_8192" if cap == 4096 else "REVIEW"
-    if any(
-        any(
-            r.get("channel") == "unexpected" or (SETTINGS[name].on and r["T"] is None)
-            for r in rows
-        )
-        for name, rows in by_setting.items()
-    ):
-        return "REVIEW"
-    # A tree-free abstention must neither lower nor inflate the tree parse gate.
-    # Missing receipts, truncation and channel anomalies remain technical failures.
-    for rows in by_setting.values():
-        if any("fmt" in r and r["fmt"] not in (*FORMATS, "prior") for r in rows):
+    for name, rows in by_setting.items():
+        if not rows or not all(_intact(SETTINGS[name], row) for row in rows):
             return "REVIEW"
-        counts = parse_stats(rows)
-        if counts["tree"]["parse_rate"] < 0.95 or any(
-            v["parse_rate"] < 0.90 for v in counts["by_format"].values()
+        # A uniformly malformed panel of ordinary stops can signal a broken parser.
+        # Do not infer this from sparse stops among cuts, refusals or repetitions.
+        tree = parse_stats(rows)["tree"]
+        if not tree["n"] or (
+            tree["all_invalid"] and tree["normal_stop"] == tree["n"] and not tree["refusals"]
         ):
             return "REVIEW"
     return "PASS"

@@ -159,13 +159,10 @@ class Codec(TextCodec):
 @pytest.fixture
 def case(tmp_path, monkeypatch, hub):
     work = tmp_path / "run"
-    monkeypatch.setattr(
-        sys, "argv", ["lab-rq3", "run", "--workdir", str(work), "--approve-rq3"]
-    )
+    monkeypatch.setattr(sys, "argv", ["lab-rq3", "run", "--workdir", str(work), "--approve-rq3"])
     monkeypatch.delenv("RQ2_WORKDIR", raising=False)
-    state = NS(
-        work=work, calls=Counter(), launched=[], failure=None, urls=hub[1], fail_once=True
-    )
+    monkeypatch.delenv("RQ3_ASSET_WORKDIR", raising=False)
+    state = NS(work=work, calls=Counter(), launched=[], failure=None, urls=hub[1], fail_once=True)
     for mod in (controller, smoke):
         monkeypatch.setattr(mod, "_hardware", lambda: (dict(family="Ada", cuda="12.9"), UUIDS))
     for mod in (controller, smoke, workflow):
@@ -223,26 +220,24 @@ def case(tmp_path, monkeypatch, hub):
                 state.calls[self.phase, s.name, self.cap, row["id"]] += 1
                 header = [] if not s.on else ([4, 2, 5] if s.family == "gemma" else [2, 3])
                 answer = 8 if row["fmt"] == "prior" else 1
-                retry = (
-                    state.failure in ("repeat", "calibrate")
-                    and self.phase == "calibration"
-                    and s.name == "gemma26-on"
-                    and (self.cap == 4096 or state.failure == "calibrate")
-                )
-                out = NS(
-                    token_ids=header + [answer, 0], finish_reason="length" if retry else "stop"
-                )
+                out = NS(token_ids=header + [answer, 0], finish_reason="stop")
+                if self.phase == "calibration" and s.name == "gemma26-on":
+                    if state.failure == "calibrate":
+                        out = NS(token_ids=[4, 2, 5, 3, 0], finish_reason="stop")
+                    if state.failure in ("truncated", "short") and row["fmt"] == "A":
+                        n = self.cap if state.failure == "truncated" else 128
+                        out = NS(token_ids=[4] + [2] * (n - 1), finish_reason="length")
                 replies.append(NS(outputs=[out], prompt_token_ids=[4, 1, 0]))
             return replies
 
     def spawn(commands):
         for folder, task, ids, file, i, n, model, cap, context, template in commands:
             name, split, which = task
+            assert cap == 32768 and context == 32768 + 3
+            assert 0 < model["engine_width"] <= model["width"]
             if split == "test":
                 state.launched.append(file.name)
-            rows = controller.schedule(
-                workflow.read_rows(folder / f"{split}-{name}.jsonl"), which
-            )
+            rows = controller.schedule(workflow.read_rows(folder / f"{split}-{name}.jsonl"), which)
             part = engine.distribute(rows, n)[i]
             engine.execute(part, file, Pipe(split, cap), width=16)
 
@@ -267,7 +262,9 @@ def test_one_delivery(case):
     assert len(stats["smoke"]["replicas"]) == 26 and len(stats["calibration"]) == 8
     assert case.calls["validated"] > 1000
     for key in models.EXTERNAL:
-        off = stats["calibration"][key]["rounds"]["4096"][key + "-off"]
+        off = stats["calibration"][key]["rounds"]["32768"][key + "-off"]
+        assert off["panels"]["ncbi/prior"]["n"] == 16
+        assert off["panels"]["ncbi/anonymous"]["by_format"]["A"]["n"] == 16
         assert off["prior"]["n"] == 16 and off["prior"]["refusal_rate"] == 1
         assert off["tree"]["parse_rate"] == 1 and off["parse_rate"] < 1
     before = case.calls.copy()
@@ -275,30 +272,36 @@ def test_one_delivery(case):
     assert case.calls == before
     archive = case.work / "rq3-COMPLETE.zip"
     with ZipFile(archive) as z:
-        assert len(json.loads(z.read("results.json"))["settings"]) == 11
+        report = json.loads(z.read("results.json"))
+        assert len(report["settings"]) == 11
+        assert report["budget"]["deadlines"] == [4096, 8192, 16384, 32768]
+        assert len(report["budget"]["settings"]) == 11
+        assert set(report["budget"]["settings"]["gemma26-on"]["H4"]) == {"A", "H"}
+        assert b"Secondary sensitivity checks" in z.read("summary.md")
     archive.write_bytes(b"bad")
     with pytest.raises(ValueError):
         delivery.verify_package(archive)
 
 
-@pytest.mark.parametrize("phase", ["smoke", "calibrate", "repeat"])
-def test_gate_or_retry(case, phase):
+@pytest.mark.parametrize("phase", ["smoke", "calibrate", "truncated"])
+def test_technical_gate_and_single_budget(case, phase):
     case.failure = phase
-    status, stats = _invoke(case, 0 if phase == "repeat" else 3)
+    status, stats = _invoke(case, 0 if phase == "truncated" else 3)
     if phase == "smoke":
         assert status["stage"] == "smoke" and stats["smoke"]["issues"]
         assert not (case.work / "study").exists()
     else:
         assert set(stats["calibration"]) == set(models.CHECKPOINTS)
         result = stats["calibration"]["gemma26"]
-        assert set(result["rounds"]) == {"4096", "8192"}
-        assert result["transitions"] == [
-            "REPEAT_8192",
-            "PASS" if phase == "repeat" else "REVIEW",
-        ]
-        assert result["cap"] == 8192 and result["passed"] == (phase == "repeat")
-        assert all(v["cap"] == 4096 for k, v in stats["calibration"].items() if k != "gemma26")
-    if phase != "repeat":
+        assert set(result["rounds"]) == {"32768"}
+        assert result["transitions"] == ["PASS" if phase == "truncated" else "REVIEW"]
+        assert all(v["cap"] == 32768 for v in stats["calibration"].values())
+        if phase == "truncated":
+            stats_a = result["rounds"]["32768"]["gemma26-on"]["by_format"]["A"]
+            assert stats_a["truncated_open"] == stats_a["n"] and stats_a["parse_rate"] == 0
+            assert case.launched and status["stage"] == "package"
+            assert max(v for k, v in case.calls.items() if isinstance(k, tuple)) == 1
+    if phase != "truncated":
         assert not case.launched
         before = case.calls.copy()
         _invoke(case, 3)
@@ -428,3 +431,83 @@ def test_both_tokens_cleared_even_when_download_fails(case, monkeypatch):
     status, _ = _invoke(case, 3)
     assert status["stage"] == "download"
     assert "HUGGING_FACE_HUB_TOKEN" not in os.environ and "HF_TOKEN" not in os.environ
+
+
+def test_early_length_is_technical_failure(case):
+    case.failure = "short"
+    status, _ = _invoke(case, 3)
+    assert status["stage"] == "calibrate" and not case.launched
+
+
+def test_read_only_reuse_in_fresh_directory(case, monkeypatch):
+    case.failure = "calibrate"
+    _invoke(case, 3)
+    source = case.work
+    # rq3-anon predates the separate asset location and carries a different
+    # study digest. Model and input manifests remain valid across this change.
+    previous = "053e5c9e3d89e008fd9003eee509b82a423c627e0a9e2ce7671f623d924e4bf3"
+    assert previous != workflow.fingerprint()
+    identity = dict(study=previous, workdir=str(source))
+    (source / "run.json").write_text(json.dumps(identity))
+    manifest = source / "study/input.json"
+    meta = workflow.load(manifest)
+    meta["inputs"]["source"] = previous
+    meta["models"] = workflow.load(source / "registry.json")
+    manifest.write_text(json.dumps(meta))
+    for step, path in (("prepare", manifest), ("download", source / "registry.json")):
+        stamp = dict(study=previous, sha256=workflow.file_hash(path))
+        (source / (step + ".done")).write_text(json.dumps(stamp))
+
+    def hashes():
+        return {str(p): workflow.file_hash(p) for p in source.rglob("*") if p.is_file()}
+
+    before = hashes()
+    old_calls = len(case.urls)
+    case.work = source.parent / "new"
+    case.failure = None
+    monkeypatch.setenv("RQ3_ASSET_WORKDIR", str(source))
+    monkeypatch.setattr(
+        sys, "argv", ["lab-rq3", "run", "--workdir", str(case.work), "--approve-rq3"]
+    )
+    status, tech = _invoke(case)
+    assert tech["previous_input_digests"] == "verified"
+    assert status["status"] == "COMPLETE" and len(case.urls) == old_calls
+    assert not (case.work / "assets").exists()
+    assert before == hashes()
+    assert case.calls["smoke"] == 22
+    with pytest.raises(ValueError, match="separate"):
+        automatic.run(source / "unsafe", approved=True)
+    assert not (source / "unsafe").exists()
+    marker = source / "registry.json"
+    marker.write_text(marker.read_text() + " ")
+    with pytest.raises(ValueError, match="Snapshot"):
+        automatic._reuse_registry(source)
+
+
+def test_prior_cap_cannot_release_a_new_run():
+    weights = {
+        key: dict(
+            decision="PASS",
+            cap=32768,
+            rounds={"32768": {s.name: {} for s in models.SETTINGS.values() if s.key == key}},
+        )
+        for key in models.CHECKPOINTS
+    }
+    doc = dict(decision="PASS", weights=weights)
+    assert controller.validate_calibration(doc)
+    for cap in (4096, 8192, 16384):
+        weights["granite8"]["cap"] = cap
+        with pytest.raises(ValueError, match="budget"):
+            controller.validate_calibration(doc)
+
+
+def test_prior_prepared_workspace_requires_input_metadata(tmp_path):
+    assert automatic._compare_inputs(tmp_path, {}) == "unavailable"
+    (tmp_path / "prepare.done").touch()
+    with pytest.raises(ValueError, match="Missing earlier"):
+        automatic._compare_inputs(tmp_path, {})
+    (tmp_path / "prepare.done").unlink()
+    (tmp_path / "study").mkdir()
+    (tmp_path / "study" / "input.json").symlink_to(tmp_path / "missing")
+    with pytest.raises(ValueError, match="Unverified earlier"):
+        automatic._compare_inputs(tmp_path, {})

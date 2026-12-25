@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from rq3 import tokens
 from rq3.controller import make_report
 from rq3.engine import LocalEngine, collect, execute
-from rq3.models import CHECKPOINTS, SETTINGS
+from rq3.models import CHECKPOINTS, OUTPUT_CAP, SETTINGS
 from rq3.panels import generate
 from rq3.tests.test_tokens import FakeTokenizer
 from rq3.workflow import Audit, read_rows, write_rows
@@ -60,7 +60,7 @@ def test_eleven_modes_to_reports(monkeypatch, tmp_path):
         root = tmp_path / s.name
         root.mkdir()
         (root / "config.json").write_text('{"eos_token_id":0}')
-        pipe = LocalEngine(s, codecs[s.key], root, 4096, 8, 8192)
+        pipe = LocalEngine(s, codecs[s.key], root, OUTPUT_CAP, 8, OUTPUT_CAP + 4096)
         pipe.monitor = SimpleNamespace(reset=lambda: None, _sample=lambda: None, peak=1.0)
         part = [r for r in rows if r["setting"] == s.name]
         file = root / "receipts"

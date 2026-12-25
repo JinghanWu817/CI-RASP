@@ -251,3 +251,17 @@ def test_coverage_and_rematching_use_preanswer_features_in_every_draw():
     # Restrict to a draw where the optimal partner has changed.
     z = common_support(rows, w[:, :2], FORMATS)
     assert z["matched"]["H-A"]["high_minus_low_savings"]["ci95"] == pytest.approx([4, 4])
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_h2_midpoint_without_observed_thinking_keeps_contrast_unresolved(missing):
+    rows = list(_rows(range(4, 9), 50))
+    midpoint = next(r for r in rows if r["h"] == 6 and r["fmt"] == "A")
+    midpoint.update(missing=missing, T=None)
+    result = summarize(rows, draws=60)["settings"]["qwen36-on"]["H2-N"]
+    panel = result["natural"]
+    assert panel["curve"][6]["G_T"]["estimate"] is None
+    assert panel["high_minus_low"]["G_T"]["estimate"] == pytest.approx(9.6)
+    assert result["passed"] is None
+    assert not panel["complete"] and panel["incomplete"] == 1
+    assert all(s["robust"] is None for s in panel["tail"]["by_K"].values())

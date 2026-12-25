@@ -25,7 +25,7 @@ def _data(trees, prior):
     }
 
 
-def test_prior_refusal_and_malformed_answers_cannot_move_tree_parse_gate():
+def test_prior_cannot_move_tree_parse_warnings():
     # Real 864 + 16 count. Five malformed answers per format still pass 95%.
     trees = [_row(f, "Yes." if i < 5 else "Yes") for f in FORMATS for i in range(108)]
     prior = [_row("prior", "I cannot determine the answer.")] * 15 + [_row("prior", "Yes.")]
@@ -35,24 +35,36 @@ def test_prior_refusal_and_malformed_answers_cannot_move_tree_parse_gate():
     assert stats["prior"]["refusal_rate"] == 15 / 16
     assert stats["prior"]["invalid"] == 16
     assert set(stats["by_format"]) == set(FORMATS)
-    assert models.decision(_data(trees, prior), 4096) == "PASS"
-    # Four more malformed tree answers. Even perfect prior answers cannot rescue it.
+    assert "low_tree_parse_rate" not in stats["warnings"]
+    assert "refusal" in stats["warnings"]
+    assert models.decision(_data(trees, prior), models.OUTPUT_CAP) == "PASS"
+    # Four more malformed tree answers. Perfect priors cannot hide the tree warning.
     trees[5:9] = [_row(FORMATS[0], "Yes.")] * 4
     prior = [_row("prior")] * 16
     stats = controller.technical(trees + prior)
     assert stats["parse_rate"] == 0.95 > stats["tree"]["parse_rate"]
-    assert models.decision(_data(trees, prior), 4096) == "REVIEW"
+    assert "low_tree_parse_rate" in stats["warnings"]
+    assert models.decision(_data(trees, prior), models.OUTPUT_CAP) == "PASS"
+    malformed = [_row(f, "Yes.") for f in FORMATS]
+    assert models.decision(_data(malformed, prior), models.OUTPUT_CAP) == "REVIEW"
 
 
 def test_prior_missing_is_not_refusal_and_still_blocks():
     trees = [_row(f) for f in FORMATS]
     missing = dict(_row("prior", "I don't know."), missing=True)
     assert controller.technical(trees + [missing])["prior"]["refusals"] == 0
-    assert models.decision(_data(trees, [missing]), 4096) == "REVIEW"
-    assert models.decision(_data(trees, [_row("prior", "", "length")]), 4096) == "REPEAT_8192"
+    assert models.decision(_data(trees, [missing]), models.OUTPUT_CAP) == "REVIEW"
+    cut = dict(_row("prior", "", "length"), O=models.OUTPUT_CAP)
+    assert models.decision(_data(trees, [cut]), models.OUTPUT_CAP) == "PASS"
+    stats = controller.technical(trees + [cut])
+    assert stats["prior"]["truncated_off"] == 1
+    assert stats["tree"]["truncated"] == 0
+    assert "truncated" in stats["warnings"]
+    unexpected = dict(cut, channel="unexpected")
+    assert models.decision(_data(trees, [unexpected]), models.OUTPUT_CAP) == "REVIEW"
 
 
-def _replica(name, index, uuids):
+def _replica(name, index, uuids, width=8):
     s = models.SETTINGS[name]
     result = dict(
         name=name,
@@ -64,6 +76,14 @@ def _replica(name, index, uuids):
         channels={"counted": 5, "truncated_open": 3} if s.on else {"off": 8},
         missing_thought_count=0,
         cap=128,
+        max_input=312,
+        output_cap=32768,
+        context=34907,
+        engine_width=width,
+        capacity_input=34899,
+        capacity_output=8,
+        capacity_seconds=1.0,
+        capacity_peak_gib=37.8,
         load_peak_gib=37.2,
         peak_gb=37.5,
         total_gib=[47.5] * s.tp,
@@ -81,6 +101,8 @@ def green_report():
         kind="synthetic",
         uuids=UUIDS[:],
         hardware=dict(family="Ada", cuda="12.9"),
+        widths=dict.fromkeys(models.CHECKPOINTS, 8),
+        effective_widths=dict.fromkeys(models.CHECKPOINTS, 8),
         snapshots={key: smoke.sha(key) for key in models.CHECKPOINTS},
         replicas={
             f"{s.name}-{i}.json": _replica(s.name, i, UUIDS[i * s.tp : (i + 1) * s.tp])
@@ -93,7 +115,7 @@ def green_report():
 def fake_launch(commands, target):
     assert target is smoke._worker
     for path, name, i, uuids, model in commands:
-        smoke.save(path / f"{name}-{i}.json", _replica(name, i, uuids))
+        smoke.save(path / f"{name}-{i}.json", _replica(name, i, uuids, model["width"]))
 
 
 def test_grid_smoke_complete_and_verifies_vision_mode():
@@ -133,6 +155,14 @@ def test_grid_smoke_complete_and_verifies_vision_mode():
         dict(uuid=UUIDS[1:3]),
         dict(load_seconds=None),
         dict(batch_wall_seconds=0),
+        dict(engine_width=4),
+        dict(context=34906, capacity_input=34898),
+        dict(max_input=2140),
+        dict(capacity_input=34898),
+        dict(capacity_output=7),
+        dict(output_cap=16384),
+        dict(capacity_seconds=0),
+        dict(capacity_peak_gib=48.0),
     ],
 )
 def test_smoke_defects_stop_automatic_release(change):
@@ -197,3 +227,41 @@ def test_smoke_interrupted_during_second_replica(monkeypatch, tmp_path, event):
     assert smoke.run_auto(work, registry) == report
     assert len(calls) == (27 if event == "reallocated" else 26)
     assert calls[:2] == ([0, 0] if event == "reallocated" else [0, 1])
+
+
+def test_calibration_splits_panels_and_external_views():
+    stats = controller.technical(
+        [
+            dict(_row("N"), panel="natural"),
+            dict(_row("N", "", "length"), panel="ncbi", view="named", O=models.OUTPUT_CAP),
+            dict(_row("N"), panel="ncbi", view="anonymous"),
+        ]
+    )
+    assert stats["panels"]["natural"]["truncated"] == 0
+    assert stats["panels"]["ncbi/named"]["truncated"] == 1
+    assert stats["panels"]["ncbi/anonymous"]["n"] == 1
+
+
+def test_review_archive_explains_absent_thinking_measurements():
+    from rq3.delivery import calibration_summary
+
+    def stub(name, cap):
+        normal = dict(_row("A"), setting=name, panel="natural")
+        if name.endswith("-off"):
+            return [normal]
+        return [
+            dict(normal, channel="missing"),
+            dict(normal, channel="unexpected", label=None, invalid=True),
+            dict(normal, missing=True, channel="missing", O=None, label=None),
+        ]
+
+    decision = controller.calibrate_weight("gemma26", stub)
+    assert decision["decision"] == "REVIEW"
+    public = calibration_summary({"weights": {"gemma26": decision}})
+    joint = public["gemma26"]["rounds"][str(models.OUTPUT_CAP)]
+    assert joint["gemma26-off"]["missing_thought_count"] == 0
+    on = joint["gemma26-on"]
+    for group in (on, on["panels"]["natural"], on["by_format"]["A"]):
+        assert group["missing_thought_count"] == 2
+        assert group["unexpected"] == 1
+        assert group["missing"] == 1

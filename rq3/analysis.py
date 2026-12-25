@@ -14,6 +14,7 @@ from statistics import fmean
 
 import numpy as np
 
+from . import tail
 from .inference import integer_bootstrap, interval, resample, score
 from .natural import common_support, same_height, tree_weights
 
@@ -132,7 +133,7 @@ def _positive(effect):
     return bool(effect and not effect.get("degenerate", True) and effect["lower"] > 1e-12)
 
 
-def _tree_blocks(rows, formats):
+def _tree_blocks(rows, formats, *, allow_missing=False):
     """Four exact common questions per tree, or four paired interventions."""
     valid = []
     blocks = _group(rows, "block")
@@ -145,7 +146,7 @@ def _tree_blocks(rows, formats):
             and all(len(groups[f]) == 4 for f in formats)
             and len(cells[0]) == 4
             and all(s == cells[0] for s in cells)
-            and all(_joint(groups[f]) is not None for f in formats)
+            and (allow_missing or all(_joint(groups[f]) is not None for f in formats))
         ):
             valid.append((name, block[0]["h"], groups))
     return valid, len(blocks) - len(valid)
@@ -457,6 +458,34 @@ def _metrics(rows):
     return u
 
 
+def _budget_metrics(rows):
+    """Secondary absolute levels and paired contrasts, including unknown cap states."""
+    groups = _group(rows, "fmt")
+    result = {}
+    for name in ("T", "O", "U", "C", "C_open"):
+        if name in ("C", "C_open"):
+            bounds = {
+                f: tuple(map(fmean, zip(*(tail.cap_range(r, name) for r in group))))
+                for f, group in groups.items()
+            }
+        else:
+            bounds = {f: _mean_cost_bounds(group, name) for f, group in groups.items()}
+        measures = {}
+        for label, formats in (("implicit", IMPLICIT), ("explicit", EXPLICIT)):
+            measures[f"{name}_{label}"] = [_mean(bounds[f][i] for f in formats) for i in (0, 1)]
+        if name in ("C", "C_open"):
+            for key, a, b in (
+                (f"G_{name}", measures[f"{name}_implicit"], measures[f"{name}_explicit"]),
+                (f"{name}_A-H", bounds["A"], bounds["H"]),
+                (f"{name}_N-NH", bounds["N"], bounds["NH"]),
+            ):
+                measures[key] = [a[0] - b[1], a[1] - b[0]]
+        for key, (lo, hi) in measures.items():
+            result[key] = lo if lo == hi else None
+            result[key + "_min"], result[key + "_max"] = lo, hi
+    return result
+
+
 def _delta(a, b):
     diff = {k: _difference(a[k], b[k]) for k in a.keys() & b.keys()}
     for lo in diff:
@@ -579,10 +608,13 @@ def _natural(rows, seed, draws, off):
     blocks = {key: group for key, group in sorted(raw.items()) if _complete_grid(group, 4)}
     h = [v[0]["h"] for v in blocks.values()]
     units = [_metrics(group) for group in blocks.values()]
+    # h=6 has zero weight in the high-low contrast but belongs to the required
+    # five-height panel. Keep partial measurements in the identification bounds.
+    incomplete = len(raw) - len(blocks) + sum(u["G_T"] is None for u in units)
     result = dict(
         by_height=dict(Counter(h)),
-        incomplete=len(raw) - len(blocks),
-        complete=Counter(h) == {x: 50 for x in HEIGHTS} and len(raw) == 250,
+        incomplete=incomplete,
+        complete=not incomplete and Counter(h) == {x: 50 for x in HEIGHTS} and len(raw) == 250,
     )
     weights = tree_weights(h, seed, draws)
     result["curve"] = {
@@ -597,6 +629,33 @@ def _natural(rows, seed, draws, off):
     }
     result["overall"] = _effects(units, h, seed, draws)
     result["high_minus_low"] = _high_minus_low(units, h, seed, draws)
+    # Keep the original point estimates and bootstrap columns identical. Use the
+    # same whole-tree multiplicities for all secondary outcomes and tail bounds.
+    budget = [_budget_metrics(group) for group in blocks.values()]
+
+    def add_secondary(target, effects):
+        for value in effects.values():
+            value.pop("p", None)
+        target.update(effects)
+
+    for x, curve in result["curve"].items():
+        same = np.asarray(h) == x
+        add_secondary(
+            curve,
+            _effects(
+                [u for u, k in zip(budget, h) if k == x],
+                [x] * h.count(x),
+                seed,
+                draws,
+                weights=weights[same, 1:].T,
+            ),
+        )
+    add_secondary(result["overall"], _effects(budget, h, seed, draws))
+    add_secondary(result["high_minus_low"], _high_minus_low(budget, h, seed, draws))
+    if result["high_minus_low"]:
+        result["tail"] = tail.thinking(
+            units, budget, h, seed, draws, _primary(result, "high_minus_low")
+        )
     result["savings"] = _savings(blocks, h, seed, draws)
     questions = list(_question_rows(blocks))
     result["common_support"] = common_support(questions, weights, FORMATS)
@@ -772,6 +831,16 @@ def _quality_cost_bounds(rows):
 
 def _h4(rows, seed, draws):
     quality = [x for x in rows if x["fmt"] in ("A", "H")]
+    result = _h4_primary(quality, seed, draws)
+    roster, malformed = _tree_blocks(quality, "AH", allow_missing=True)
+    if roster and not malformed:
+        result.update(
+            tail.paired(roster, result, seed, draws, truth=_truth, cost_range=_cost_range)
+        )
+    return result
+
+
+def _h4_primary(quality, seed, draws):
     extra = [x for x in quality if x["panel"] == "extra"]
     trees, excluded = _tree_blocks(quality, "AH")
     labels = [h for _, h, _ in trees]

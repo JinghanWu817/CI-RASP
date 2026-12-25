@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from . import architecture, panels, ncbi, exclusions, upstream
-from .models import CHECKPOINTS, SETTINGS, STUDY, parse, G_START, G_END
+from .models import OUTPUT_CAP, CHECKPOINTS, SETTINGS, STUDY, parse, G_START, G_END
 from .workflow import (
     Audit,
     context_limit,
@@ -68,9 +68,7 @@ def _validated(index, cache):
             or not {"tokenizer.json", "config.json"} <= item["files"].keys()
         ):
             raise ValueError(key)
-        actual = {
-            p.name for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")
-        }
+        actual = {p.name for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")}
         if actual != item["files"].keys():
             raise ValueError((key, actual ^ item["files"].keys()))
         for name, expected in item["files"].items():
@@ -111,7 +109,7 @@ def _worker(task):
                 measures["openings"] += len(r["names"])
                 measures["closings"] += len(r["names"]) if r["fmt"] in ("N", "NH") else 0
             measures["query_names"] += 2
-            if r["L"] + 8192 > limit:
+            if r["L"] + OUTPUT_CAP > limit:
                 raise ValueError("Insufficient context after reserving maximum output")
             for name in ("marks", "levels", "names", "events", "projections", "_ids"):
                 r.pop(name, None)
@@ -138,7 +136,7 @@ def _widths(rows, limit, scheduled):
             return dict(median=float(med), p95=float(p95), maximum=int(high))
 
         length = profile([r["L"] for r in group])
-        margin = limit - length["maximum"] - 8192
+        margin = limit - length["maximum"] - OUTPUT_CAP
         if margin < 0:
             raise ValueError(f"Cannot fit all encoded names for {key}")
         output[key][fmt] = dict(
@@ -150,7 +148,8 @@ def _widths(rows, limit, scheduled):
                 [r[k][1] - r[k][0] for r in group for k in ("b_s", "b_t", "q_s", "q_t")]
             ),
             context=limit,
-            remaining_after_cap8192=margin,
+            output_cap=OUTPUT_CAP,
+            remaining_after_cap=margin,
         )
     if any(set(z) != set(FORMATS) for z in output.values()):
         raise ValueError("Missing scientific-name format")

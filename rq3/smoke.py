@@ -1,4 +1,4 @@
-"""One fixed synthetic batch per replica. No study panels, scores or phase transitions."""
+"""Synthetic parser and full-context checks. No study panels or scores."""
 
 import math
 import re
@@ -9,7 +9,7 @@ from uuid import UUID
 from ci_rasp.formats import FORMATS
 from .controller import PeakMemory, _hardware, _spawn, configure_worker, technical
 from .engine import IntegrityError, LocalEngine, RetryRequest, _missing, output, sha
-from .models import CHECKPOINTS, ROOT, SETTINGS, STUDY, check_mode, messages
+from .models import CHECKPOINTS, OUTPUT_CAP, ROOT, SETTINGS, STUDY, check_mode, messages
 from .tokens import encode
 from .workflow import (
     check_registry,
@@ -23,6 +23,9 @@ from .workflow import (
 )
 
 CAP = 128
+# Largest previously audited prompt. Production sizes come from the new input manifest.
+INPUT_RESERVE = 2139
+CAPACITY_DECODE = 8
 VISION = frozenset({"gemma26", "gemma31", "qwen36", "qwen38", "exaone45"})
 
 
@@ -88,6 +91,7 @@ def probe(rows, pipe):
             r = _missing(row)
         r.update(
             fmt=row["fmt"],
+            setting=pipe.setting.name,
             amortized_seconds=pipe.generate_seconds / len(rows),
             peak_gb=pipe.peak_gb,
         )
@@ -95,7 +99,6 @@ def probe(rows, pipe):
     result = technical(records)
     result.update(
         verified_inputs=sum(not r["missing"] for r in records),
-        missing_thought_count=sum(pipe.setting.on and r["T"] is None for r in records),
         language_model_only=_text_only(pipe),
         language_model_only_requested=pipe.text_only,
         stop_ids=sorted(pipe.stop_ids),
@@ -129,6 +132,64 @@ def _visible_uuids():
     ]
 
 
+def _capacity_probe(pipe):
+    """Exercise one long prefill and the final decode positions, outside study timing."""
+    n = pipe.context - CAPACITY_DECODE
+    pattern = pipe.tokenizer(" A B C D", add_special_tokens=False)["input_ids"]
+    if not pattern:
+        raise IntegrityError("Empty synthetic token pattern")
+    ids = (list(pattern) * (1 + n // len(pattern)))[:n]
+    params = pipe.cls(
+        n=1,
+        temperature=0.0,
+        max_tokens=CAPACITY_DECODE,
+        ignore_eos=True,
+        detokenize=False,
+    )
+    pipe.monitor.reset()
+    start = time.monotonic()
+    replies = pipe.llm.generate(
+        [{"prompt_token_ids": ids.copy()}], sampling_params=[params], use_tqdm=False
+    )
+    elapsed = time.monotonic() - start
+    pipe.monitor._sample()
+    if (
+        len(replies) != 1
+        or list(replies[0].prompt_token_ids or []) != ids
+        or len(replies[0].outputs) != 1
+        or replies[0].outputs[0].finish_reason != "length"
+        or len(replies[0].outputs[0].token_ids) != CAPACITY_DECODE
+    ):
+        raise IntegrityError("Synthetic request did not reach the context boundary")
+    return dict(
+        capacity_input=n,
+        capacity_output=CAPACITY_DECODE,
+        capacity_seconds=elapsed,
+        capacity_peak_gib=pipe.monitor.peak,
+    )
+
+
+def _memory_error(exc):
+    """Only explicit GPU or KV exhaustion can trigger the next engine width."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        detail = str(exc).lower()
+        if type(exc).__name__ == "OutOfMemoryError" or any(
+            token in detail
+            for token in (
+                "cuda out of memory",
+                "cuda error: out of memory",
+                "no available memory for the cache blocks",
+                "larger than the available kv cache memory",
+                "larger than the maximum number of tokens that can be stored in kv cache",
+            )
+        ):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _worker(work, name, index, devices, model):
     setting = SETTINGS[name]
     configure_worker(index, setting.tp)
@@ -136,28 +197,34 @@ def _worker(work, name, index, devices, model):
     rows = fixture(setting, tokenizer, index)
     tracker = PeakMemory(devices)
     try:
-        context = max(r["L"] for r in rows) + CAP
+        context = max(INPUT_RESERVE, max(r["L"] for r in rows)) + OUTPUT_CAP
         start = time.monotonic()
-        pipe = LocalEngine(
-            setting, tokenizer, model["path"], CAP, min(len(rows), model["width"]), context
-        )
-        pipe.monitor = tracker
-        load_seconds = time.monotonic() - start
-        tracker._sample()
-        load_peak = tracker.peak
-        result = probe(rows, pipe)
+        try:
+            pipe = LocalEngine(setting, tokenizer, model["path"], CAP, model["width"], context)
+            pipe.monitor = tracker
+            load_seconds = time.monotonic() - start
+            tracker._sample()
+            load_peak = tracker.peak
+            result = _capacity_probe(pipe)
+            result.update(probe(rows, pipe))
+        except (ValueError, RuntimeError) as exc:
+            if model["width"] == 1 or isinstance(exc, IntegrityError) or not _memory_error(exc):
+                raise
+            failure = dict(name=name, replica=index, uuid=devices, failed_width=model["width"])
+            save(work / f"{name}-{index}.json", dict(failure, receipt_sha256=sha(failure)))
+            return
         result.update(
             name=name,
             replica=index,
             uuid=_visible_uuids(),
             cap=CAP,
+            output_cap=OUTPUT_CAP,
+            engine_width=model["width"],
             context=context,
             template_sha256=sha(tokenizer.get_chat_template()),
             load_seconds=load_seconds,
             load_peak_gib=load_peak,
-            total_gib=[
-                tracker.nv.nvmlDeviceGetMemoryInfo(c).total / 2**30 for c in tracker.cards
-            ],
+            total_gib=[tracker.nv.nvmlDeviceGetMemoryInfo(c).total / 2**30 for c in tracker.cards],
         )
         result["receipt_sha256"] = sha(result)
         save(work / f"{name}-{index}.json", result)
@@ -213,7 +280,13 @@ def _positive(x):
     return type(x) in (int, float) and math.isfinite(x) and x > 0
 
 
-def _problems(row, setting, index, devices):
+def _widths(width):
+    while type(width) is int and width > 0:
+        yield width
+        width //= 2
+
+
+def _problems(row, setting, index, devices, width):
     """No correctness or short-cap parse gate. Calibration uses longer outputs."""
     if (
         row.get("name") != setting.name
@@ -229,9 +302,21 @@ def _problems(row, setting, index, devices):
         or row.get("missing") != 0
     ):
         yield "incomplete verified batch"
+    if (
+        type(row.get("engine_width")) is not int
+        or row["engine_width"] != width
+        or row.get("output_cap") != OUTPUT_CAP
+        or type(row.get("max_input")) is not int
+        or row["max_input"] <= 0
+        or row.get("context") != max(INPUT_RESERVE, row["max_input"]) + OUTPUT_CAP
+        or row.get("capacity_input") != row["context"] - CAPACITY_DECODE
+        or row.get("capacity_output") != CAPACITY_DECODE
+        or not _positive(row.get("capacity_seconds"))
+    ):
+        yield "unverified engine width or full-context capacity"
     channels = row.get("channels")
     # The 128-token smoke cap intentionally permits a counted open thought.
-    allowed = {"empty", "counted", "truncated_open"} if setting.on else {"off"}
+    allowed = {"empty", "counted", "truncated_open", "repetition_open"} if setting.on else {"off"}
     if (
         not isinstance(channels, dict)
         or not set(channels) <= allowed
@@ -252,7 +337,7 @@ def _problems(row, setting, index, devices):
         or any(not _positive(x) or not 45000 <= x * 1024 <= 50500 for x in capacity)
         or any(
             not _positive(row.get(k)) or row[k] >= min(capacity)
-            for k in ("load_peak_gib", "peak_gb")
+            for k in ("load_peak_gib", "capacity_peak_gib", "peak_gb")
         )
     ):
         yield "missing or out-of-range NVML memory"
@@ -283,6 +368,15 @@ def decision(report):
         issues.append("unverified GPU family")
     if not isinstance(snapshots, dict) or set(snapshots) != set(CHECKPOINTS):
         issues.append("incomplete checkpoint set")
+    widths, effective = report.get("widths"), report.get("effective_widths")
+    if any(
+        not isinstance(w, dict) or set(w) != set(CHECKPOINTS) for w in (widths, effective)
+    ) or any(
+        type(effective[k]) is not int or effective[k] not in _widths(widths[k])
+        for k in CHECKPOINTS
+    ):
+        issues.append("invalid engine concurrency")
+        effective = {}
     expected = set()
     for name, setting in SETTINGS.items():
         tp = setting.tp
@@ -294,17 +388,60 @@ def decision(report):
                 issues.append(f"{key} missing")
                 continue
             devices = uuids[index * tp : (index + 1) * tp]
-            issues.extend(f"{key} {err}" for err in _problems(row, setting, index, devices))
+            errors = _problems(row, setting, index, devices, effective.get(setting.key))
+            issues.extend(f"{key} {err}" for err in errors)
     if set(replicas) - expected:
         issues.append("unexpected replica reports")
     return dict(decision="REVIEW" if issues else "PASS", issues=issues)
 
 
+def _trial_dir(attempt, initial, width):
+    return attempt if width == initial else attempt / f"width-{width}"
+
+
+def _trial(folder, setting, uuids, model):
+    """Resume one exact-width trial. A memory failure discards the whole trial."""
+    name, tp = setting.name, setting.tp
+
+    def read(file, i):
+        if file.is_symlink():
+            raise IntegrityError("Unexpected smoke receipt link")
+        row = load(file)
+        signature = row.pop("receipt_sha256", None)
+        if signature != sha(row):
+            raise IntegrityError("Changed partial smoke receipt")
+        if "failed_width" in row and row != dict(
+            name=name, replica=i, uuid=uuids[i * tp : (i + 1) * tp], failed_width=model["width"]
+        ):
+            raise IntegrityError("Unrelated smoke failure")
+        if "failed_width" not in row and row.get("engine_width") != model["width"]:
+            raise IntegrityError("Unexpected partial smoke concurrency")
+        return dict(row, receipt_sha256=signature)
+
+    commands, rows = [], {}
+    for i in range(4 // tp):
+        file = folder / f"{name}-{i}.json"
+        if file.exists() or file.is_symlink():
+            rows[file.name] = read(file, i)
+        else:
+            commands.append((folder, name, i, uuids[i * tp : (i + 1) * tp], model))
+    if commands:
+        print(
+            f"Synthetic preflight {name}, TP={tp}, replicas={len(commands)}, "
+            f"max_num_seqs={model['width']}",
+            flush=True,
+        )
+        _spawn(commands, target=_worker)
+        for _, _, i, _, _ in commands:
+            file = folder / f"{name}-{i}.json"
+            rows[file.name] = read(file, i)
+    return None if any("failed_width" in row for row in rows.values()) else rows
+
+
 def _run(work, models, *, resume):
     check_registry(models)
     if any(
-        work.resolve().is_relative_to(Path(model["path"]).resolve())
-        for model in models.values()
+        work.resolve().is_relative_to(Path(model["path"]).resolve()) for model in models.values()
     ):
         raise PermissionError("Use a work directory outside model snapshots")
     device, uuids = _hardware()
@@ -315,7 +452,7 @@ def _run(work, models, *, resume):
         versions=versions(),
         hardware=device,
         snapshots={k: m["sha256"] for k, m in models.items()},
-        widths={k: m.get("width") for k, m in models.items()},
+        widths={k: m["width"] for k, m in models.items()},
     )
     dest = work / "smoke.json"
     if resume and dest.exists():
@@ -328,27 +465,29 @@ def _run(work, models, *, resume):
     if attempt.is_symlink():
         raise IntegrityError("Unexpected smoke output link")
     attempt.mkdir(mode=0o700, exist_ok=True)
-    for name, setting in SETTINGS.items():
-        tp = setting.tp
-        per_model = range(4 // tp)
-        commands = []
-        for i in per_model:
-            file = attempt / f"{name}-{i}.json"
-            if not file.exists():
-                commands.append(
-                    (attempt, name, i, uuids[i * tp : (i + 1) * tp], models[setting.key])
-                )
+    report["effective_widths"] = {}
+    paths = []
+    for key in CHECKPOINTS:
+        model = models[key]
+        modes = [s for s in SETTINGS.values() if s.key == key]
+        for width in _widths(model["width"]):
+            folder = _trial_dir(attempt, model["width"], width)
+            if folder.is_symlink():
+                raise IntegrityError("Unexpected smoke output link")
+            folder.mkdir(mode=0o700, exist_ok=True)
+            accepted = {}
+            for setting in modes:
+                rows = _trial(folder, setting, uuids, dict(model, width=width))
+                if rows is None:
+                    break  # Recheck every replica and both modes at the next width.
+                accepted.update(rows)
             else:
-                prior = load(file)
-                if file.is_symlink() or prior.pop("receipt_sha256", None) != sha(prior):
-                    raise IntegrityError("Changed partial smoke receipt")
-        if commands:
-            print(f"Synthetic preflight {name}, TP={tp}, replicas={len(commands)}", flush=True)
-            _spawn(commands, target=_worker)
-        for i in per_model:
-            file = f"{name}-{i}.json"
-            report["replicas"][file] = load(attempt / file)
-    paths = [str((attempt / f).relative_to(work)) for f in report["replicas"]]
+                report["effective_widths"][key] = width
+                report["replicas"].update(accepted)
+                paths.extend(str((folder / f).relative_to(work)) for f in accepted)
+                break
+        else:
+            raise RuntimeError(f"{key}: insufficient single-sequence capacity")
     report["files"] = sealed(work, paths, report["study"])
     report.update(decision(report))
     save(dest, report)
@@ -360,10 +499,15 @@ def verified_report(work, identity):
     report = load(work / "smoke.json")
     if any(report.get(k) != v for k, v in identity.items()):
         raise IntegrityError("Smoke identity mismatch")
-    prefix = sha(dict(**identity, uuids=report["uuids"], replicas={}))
-    paths = {
-        f"{prefix}/{name}-{i}.json" for name, s in SETTINGS.items() for i in range(4 // s.tp)
-    }
+    prefix = Path(sha(dict(**identity, uuids=report["uuids"], replicas={})))
+    paths = set()
+    for name, setting in SETTINGS.items():
+        width = report["effective_widths"][setting.key]
+        initial = identity["widths"][setting.key]
+        if type(width) is not int or width not in _widths(initial):
+            raise IntegrityError("Invalid smoke concurrency")
+        folder = _trial_dir(prefix, initial, width)
+        paths.update(str(folder / f"{name}-{i}.json") for i in range(4 // setting.tp))
     verify(work, report["files"], identity["study"])
     if set(report["files"]["files"]) != paths:
         raise IntegrityError("Unexpected smoke file roster")

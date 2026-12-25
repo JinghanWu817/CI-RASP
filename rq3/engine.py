@@ -9,7 +9,7 @@ from pathlib import Path
 from ci_rasp.rq3.prompts import canonical
 from ci_rasp.rq3.prompts import digest as sha
 
-from .models import SETTINGS, messages, parse
+from .models import OUTPUT_CAP, SETTINGS, messages, parse
 
 
 def distribute(rows, replicas):
@@ -320,6 +320,9 @@ class LocalEngine:
         self.setting = setting
         self.tokenizer = tokenizer
         self.cap = cap
+        self.context = context
+        if type(width) is not int or width < 1 or context <= cap:
+            raise ValueError("Invalid engine concurrency or context")
         self.peak_gb = None
         gen = Path(path) / "generation_config.json"
         config = json.loads((Path(path) / "config.json").read_text())
@@ -350,6 +353,17 @@ class LocalEngine:
             disable_log_stats=False,
             **({"language_model_only": True} if self.text_only else {}),
         )
+        # Check the post-initialization limit, including any backend auto-fit.
+        # Cache block counts alone do not imply a token capacity for hybrid models.
+        backend = getattr(self.llm, "llm_engine", None)
+        runtime = getattr(backend, "vllm_config", None)
+        for source in (self.llm, backend, runtime):
+            limit = getattr(getattr(source, "model_config", None), "max_model_len", None)
+            if limit is not None and limit < context:
+                raise IntegrityError("Engine reduced the reserved context")
+        active = getattr(getattr(runtime, "scheduler_config", None), "max_num_seqs", None)
+        if active is not None and active != width:
+            raise IntegrityError("Engine changed the requested concurrency")
 
     def __call__(self, rows):
         from .tokens import encode
@@ -357,11 +371,15 @@ class LocalEngine:
         prompts = []
         params = []
         for r in rows:
+            if r["panel"] != "synthetic" and self.cap != OUTPUT_CAP:
+                raise IntegrityError("Unexpected study output budget")
+            if r["L"] + self.cap > self.context:
+                raise IntegrityError("Prompt leaves insufficient context for output")
             msg, body = messages(r)
             ids, _ = encode(
                 self.tokenizer, msg, body, r, self.setting.template, match_only=True
             )
-            if sha(list(ids)) != r["ids_sha256"]:
+            if len(ids) != r["L"] or sha(list(ids)) != r["ids_sha256"]:
                 raise IntegrityError("Tokenizer changed after audit")
             prompts.append({"prompt_token_ids": list(ids)})
             params.append(
@@ -376,4 +394,12 @@ class LocalEngine:
         self.generate_seconds = time.monotonic() - start
         self.monitor._sample()
         self.peak_gb = self.monitor.peak
+        for reply in outputs:
+            if reply is not None and len(reply.outputs) == 1:
+                c = reply.outputs[0]
+                if c.finish_reason not in ("error", "abort") and (
+                    len(c.token_ids) > self.cap
+                    or (c.finish_reason == "length" and len(c.token_ids) != self.cap)
+                ):
+                    raise IntegrityError("Engine output violates the token budget")
         return outputs

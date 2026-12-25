@@ -15,7 +15,17 @@ import numpy as np
 from ci_rasp.rq3.prompts import canonical
 
 from .engine import LocalEngine, collect, distribute, execute, sha
-from .models import CHECKPOINTS, DUAL, EXTERNAL, FULL, SETTINGS, STUDY, decision, parse_stats
+from .models import (
+    CHECKPOINTS,
+    OUTPUT_CAP,
+    DUAL,
+    EXTERNAL,
+    FULL,
+    SETTINGS,
+    STUDY,
+    decision,
+    parse_stats,
+)
 from .workflow import (
     check_registry,
     device_family,
@@ -87,9 +97,14 @@ def technical(rows):
     complete = all(r.get("timing_complete", True) for r in rows)
     shares = [r.get("all_attempt_seconds", r.get("amortized_seconds")) for r in rows]
     wall = sum(shares) if complete and shares and None not in shares else None
+    panels = defaultdict(list)
+    for r in rows:
+        if r.get("panel") in {"natural", "paired", "extra", "ncbi"}:
+            label = "ncbi/" + r["view"] if r["panel"] == "ncbi" else r["panel"]
+            panels[label].append(r)
     return dict(
         **parse_stats(rows),
-        p99_O=float(np.quantile(counts, 0.99)) if counts else None,
+        panels={k: parse_stats(v) for k, v in panels.items()},
         channels=dict(Counter(r.get("channel") for r in rows)),
         peak_gb=maximum("peak_gb"),
         ttft=mean("ttft"),
@@ -109,14 +124,31 @@ def calibrate_all(callback):
 
 
 def calibrate_weight(key, callback):
-    history = {}
-    for cap in (4096, 8192):
-        data = {s.name: callback(s.name, cap) for s in SETTINGS.values() if s.key == key}
-        history[str(cap)] = {k: technical(v) for k, v in data.items()}
-        status = decision(data, cap)
-        if status != "REPEAT_8192":
-            return dict(decision=status, cap=cap, rounds=history)
-    raise ValueError("Unknown calibration outcome")
+    data = {s.name: callback(s.name, OUTPUT_CAP) for s in SETTINGS.values() if s.key == key}
+    return dict(
+        decision=decision(data, OUTPUT_CAP),
+        cap=OUTPUT_CAP,
+        rounds={str(OUTPUT_CAP): {name: technical(rows) for name, rows in data.items()}},
+    )
+
+
+def validate_calibration(cal):
+    """Both entry points require one complete round at exactly the study budget."""
+    if set(cal["weights"]) != set(CHECKPOINTS):
+        raise ValueError("Missing checkpoint decision")
+    for key, result in cal["weights"].items():
+        names = {s.name for s in SETTINGS.values() if s.key == key}
+        if (
+            result["cap"] != OUTPUT_CAP
+            or set(result["rounds"]) != {str(OUTPUT_CAP)}
+            or set(result["rounds"][str(OUTPUT_CAP)]) != names
+            or result["decision"] not in {"PASS", "REVIEW"}
+        ):
+            raise ValueError("Wrong calibration budget or setting roster")
+    passed = all(v["decision"] == "PASS" for v in cal["weights"].values())
+    if cal["decision"] != ("PASS" if passed else "REVIEW"):
+        raise ValueError("Inconsistent calibration gate")
+    return passed
 
 
 class PeakMemory:
@@ -178,7 +210,9 @@ def _worker(work, task, devices, file, index, count, model, cap, context, templa
     if sha(tok.get_chat_template()) != template:
         raise ValueError("Changed chat template")
     tracker = PeakMemory(devices)
-    engine = LocalEngine(s, tok, model["path"], cap, model["width"], context)
+    engine = LocalEngine(
+        s, tok, model["path"], cap, model.get("engine_width", model["width"]), context
+    )
     engine.monitor = tracker
     try:
         execute(rows, file, engine, width=model["width"])
@@ -268,12 +302,7 @@ def _run(work, calibration):
     if not calibration:
         cal = load(work / "calibration.json")
         verify(work, cal["receipts"], source)
-        if (
-            cal["hardware"] != device
-            or cal["decision"] != "PASS"
-            or set(cal["weights"]) != set(CHECKPOINTS)
-            or any(x["decision"] != "PASS" for x in cal["weights"].values())
-        ):
+        if not validate_calibration(cal) or cal["hardware"] != device:
             raise ValueError("All checkpoints must pass on the same hardware")
         source = sha([source, file_hash(work / "calibration.json")])
     stamp = work / f"{phase}-identity.json"
@@ -333,7 +362,13 @@ def _run(work, calibration):
             p: s.counts(calibration, trees=meta["ncbi_trees"])[p] for p in panels
         }:
             raise ValueError("Incomplete job")
-        return collect(rows, [work / f for f in files])
+        completed = collect(rows, [work / f for f in files])
+        for row in completed:
+            if not row["missing"] and (
+                not 0 <= row["O"] <= cap or (row["truncated"] and row["O"] != cap)
+            ):
+                raise ValueError("Unexpected generation limit or context clipping")
+        return completed
 
     start = time.monotonic()
     result = {}
@@ -383,11 +418,13 @@ def _publish(path, content):
 
 def make_report(work, rows, *, draws, appendix=True):
     from .analysis import summarize
+    from . import budget
     from .architecture import architecture
 
     native = [r for r in rows if r["panel"] != "ncbi"]
     external = [r for r in rows if r["panel"] == "ncbi"]
     result = summarize(native, seed=STUDY["seed"], draws=draws)
+    result["budget"] = budget.summarize(rows, seed=STUDY["seed"], draws=draws)
     if external:
         from . import external_stats
 
@@ -400,6 +437,10 @@ def make_report(work, rows, *, draws, appendix=True):
 
     lines = [
         "# RQ3 · Paired evaluation",
+        "",
+        f"Maximum {OUTPUT_CAP:,} output tokens per question, with natural stopping. "
+        "Truncated answers count as errors and consume their actual token cost. "
+        "The main H2-N contrast measures spending within this budget.",
         "",
         "| Test | Gemma 26B | Granite 8B | Qwen3.6 35B | All three |",
         "|---|---|---|---|---|",
@@ -471,9 +512,7 @@ def make_report(work, rows, *, draws, appendix=True):
         cells = []
         for k in ("B12", "B6", "B2", "without_named"):
             group = z["H1"].get(k, {})
-            cells.append(
-                number(group.get("estimate")) + " [" + str(group.get("hits", "—")) + "]"
-            )
+            cells.append(number(group.get("estimate")) + " [" + str(group.get("hits", "—")) + "]")
         lines.append("| " + " | ".join([name, *cells]) + " |")
 
     def lower(d, field):
@@ -515,9 +554,7 @@ def make_report(work, rows, *, draws, appendix=True):
         if "H2-N" not in z:
             continue
         d = z["H2-N"]["natural"]
-        cells = [
-            number(d["curve"].get(h, {}).get("G_T", {}).get("estimate")) for h in range(4, 9)
-        ]
+        cells = [number(d["curve"].get(h, {}).get("G_T", {}).get("estimate")) for h in range(4, 9)]
         cells.extend(number(d["savings"].get(k, {}).get("estimate")) for k in ("T", "O", "U"))
         lines.append("| " + " | ".join([name, *cells]) + " |")
     lines.extend(
@@ -548,6 +585,53 @@ def make_report(work, rows, *, draws, appendix=True):
                 )
                 + " |"
             )
+    lines.extend(budget.markdown(result["budget"]))
+    lines += [
+        "",
+        "### Secondary sensitivity checks",
+        "",
+        "The H2-N column extends open cuts in the adverse direction. For H4 we credit "
+        "all A cuts as correct and charge extra output only to H cuts. These scenarios "
+        "do not change the primary decisions. Bounds are one-sided at 98.75%.",
+        "",
+        "| Setting | Extra allowance | H2-N worst lower | H minus optimistic A lower | Worst U ratio upper |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for name, z in result["settings"].items():
+        if "H4" not in z:
+            continue
+        tail = z["H2-N"]["natural"].get("tail", {}).get("by_K", {})
+        pro = z["H4"].get("pro_A", {})
+        for k, case in pro.get("by_K", {}).items():
+            ratio = case["U_H_over_A"]
+            cells = [
+                name,
+                str(k),
+                number(tail.get(k, {}).get("min", {}).get("lower")),
+                number(pro["H_minus_A_plus"]["decision_lower"]),
+                number(ratio.get("max", ratio).get("upper")),
+            ]
+            lines.append("| " + " | ".join(cells) + " |")
+    lines += [
+        "",
+        "### Where the A to H saving comes from",
+        "",
+        "Each cell contributes to the full-sample mean of U(A) minus U(H). "
+        "The last two columns give fractions of all question pairs.",
+        "",
+        "| Setting | Neither cut | Only A cut | Only H cut | Both cut | A cut, H correct | H cut, A correct |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for name, z in result["settings"].items():
+        part = z.get("H4", {}).get("decomposition", {}).get("question")
+        if not part:
+            continue
+        cells = [
+            number(part["groups"][g]["contribution"]["estimate"])
+            for g in ("neither", "A_only", "H_only", "both")
+        ]
+        cells.extend(number(part[k]["estimate"]) for k in ("A_cap_H_correct", "H_cap_A_correct"))
+        lines.append("| " + " | ".join([name, *cells]) + " |")
     if external:
         ext = result["ncbi"]
         lines += [
@@ -608,6 +692,8 @@ def report(work):
     inputs = _inputs(work)
     cal = load(work / "calibration.json")
     verify(work, cal["receipts"], file_hash(work / "input.json"))
+    if not validate_calibration(cal):
+        raise ValueError("Technical review incomplete")
     meta = load(work / "evaluation.json")
     verify(
         work,

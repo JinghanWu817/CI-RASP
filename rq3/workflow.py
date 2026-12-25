@@ -16,7 +16,18 @@ from ci_rasp.policy import release_id
 from ci_rasp.rq3.prompts import canonical
 from ci_rasp.rq3.prompts import digest as sha
 
-from .models import CHECKPOINTS, HERE, PROMPT, ROOT, SEED, SETTINGS, STUDY, check_mode, messages
+from .models import (
+    CHECKPOINTS,
+    OUTPUT_CAP,
+    HERE,
+    PROMPT,
+    ROOT,
+    SEED,
+    SETTINGS,
+    STUDY,
+    check_mode,
+    messages,
+)
 
 
 def file_hash(path):
@@ -122,10 +133,7 @@ def authorize(stage, work, approval):
         raise PermissionError("Study, source or approval mismatch")
     if stage != "prepare" and file_hash(work / "input.json") != auth["manifest_sha256"]:
         raise ValueError("Unapproved manifest")
-    if (
-        stage == "evaluate"
-        and file_hash(work / "calibration.json") != auth["calibration_sha256"]
-    ):
+    if stage == "evaluate" and file_hash(work / "calibration.json") != auth["calibration_sha256"]:
         raise ValueError("Unapproved calibration")
     if stage == "report" and file_hash(work / "evaluation.json") != auth["evaluation_sha256"]:
         raise ValueError("Unapproved receipts")
@@ -137,8 +145,7 @@ def validate_sources(sources):
         not isinstance(sources.get(key), list)
         or not sources[key]
         or any(
-            not isinstance(x, str)
-            or not re.fullmatch("[0-9a-f]{20}|[0-9a-f]{32}|[0-9a-f]{64}", x)
+            not isinstance(x, str) or not re.fullmatch("[0-9a-f]{20}|[0-9a-f]{32}|[0-9a-f]{64}", x)
             for x in sources[key]
         )
         for key in ("rq2", "flash")
@@ -234,6 +241,8 @@ def check_registry(registry):
             or not m["license"]
             or type(m["width"]) is not int
             or m["width"] < 1
+            or type(m.get("engine_width", m["width"])) is not int
+            or not 1 <= m.get("engine_width", m["width"]) <= m["width"]
             or m["sha256"] != snapshot(m["path"])
         ):
             raise ValueError(f"Unverified snapshot for {k}")
@@ -409,11 +418,7 @@ def validate_matrix(rows, cal, nt, root_seed=SEED):
     ids = set()
     for r in rows:
         s = SETTINGS[r["setting"]]
-        if (
-            r["id"] in ids
-            or r["split"] != ("calibration" if cal else "test")
-            or not s.accepts(r)
-        ):
+        if r["id"] in ids or r["split"] != ("calibration" if cal else "test") or not s.accepts(r):
             raise ValueError("Duplicate, foreign split or unplanned setting")
         ids.add(r["id"])
         counts[s.name, r["panel"]] += 1
@@ -436,9 +441,7 @@ def validate_matrix(rows, cal, nt, root_seed=SEED):
         for v in s.external_views()
         for f in (("prior",) if v == "prior" else FORMATS)
     }
-    if len(views) != (4 if cal else nt) * 4 or any(
-        group != expected for group in views.values()
-    ):
+    if len(views) != (4 if cal else nt) * 4 or any(group != expected for group in views.values()):
         raise ValueError("Incomplete paired NCBI views")
     if not cal:
         for s in SETTINGS.values():
@@ -449,8 +452,7 @@ def validate_matrix(rows, cal, nt, root_seed=SEED):
                         len(batch) != 200
                         or len({r["block"] for r in batch}) != 25
                         or Counter(r["h"] for r in batch) != {h: 40 for h in range(4, 9)}
-                        or {r["first"] for r in batch}
-                        != {first_format(i, 4 // s.tp, root_seed)}
+                        or {r["first"] for r in batch} != {first_format(i, 4 // s.tp, root_seed)}
                     ):
                         raise ValueError("Unbalanced H4 timing pair")
 
@@ -495,7 +497,7 @@ def prepare(work, auth):
                 raise ValueError(f"Incomplete panel {split} {key}")
             np.random.default_rng([SEED, 301, int(cal), i]).shuffle(part)
             cfg = load(Path(registry[s.key]["path"]) / "config.json")
-            if max(r["L"] for r in part) + 8192 > context_limit(cfg):
+            if max(r["L"] for r in part) + OUTPUT_CAP > context_limit(cfg):
                 raise ValueError(f"{key}: insufficient context, do not truncate the tree")
             name = f"{split}-{key}.jsonl"
             write_rows(work / name, part)

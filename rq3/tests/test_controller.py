@@ -10,7 +10,7 @@ from rq3.tests.test_tokens import FakeTokenizer
 from rq3.workflow import Audit, manifest_rows
 
 
-def test_sequence_and_recheck():
+def test_one_fixed_cap_per_setting():
     groups = phases()
     assert [g[0] for g in groups] == ["off", "natural", "extra", "ncbi"]
     todo = Counter()
@@ -23,11 +23,23 @@ def test_sequence_and_recheck():
 
     def run(s, cap):
         calls.append((s, cap))
-        return [dict(T=7 if SETTINGS[s].on else None, O=3799, truncated=False, missing=False)]
+        return [
+            dict(
+                T=7 if SETTINGS[s].on else None,
+                O=32000,
+                truncated=False,
+                missing=False,
+                invalid=False,
+                finish="stop",
+                fmt="A",
+                label="Yes",
+                channel="counted" if SETTINGS[s].on else "off",
+            )
+        ]
 
     result = calibrate_weight("granite8", run)
-    assert result["cap"] == 8192 and result["decision"] == "PASS"
-    assert len(calls) == 4 and len(set(calls)) == 4
+    assert result["cap"] == 32768 and result["decision"] == "PASS"
+    assert calls == [("granite8-off", 32768), ("granite8-on", 32768)]
 
 
 def test_schedule_replays_same_order_for_timing():
