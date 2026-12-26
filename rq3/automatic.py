@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import controller, delivery, scaling, smoke, workflow
+from . import controller, delivery, recheck, scaling, smoke, workflow
 from .engine import sha
 from .models import HERE, ROOT, STUDY, OUTPUT_CAP, DEADLINES
 from .workflow import file_hash, load, save, verify
@@ -158,9 +158,11 @@ def _inputs(work, registry, exclusions, archive, folder):
     return data
 
 
-def _phase(folder, calibration, hardware, uuids):
+def _phase(folder, calibration, hardware, uuids, *, imported=False):
     dest = folder / ("calibration.json" if calibration else "evaluation.json")
     if not dest.exists():
+        if calibration and imported:
+            raise ValueError("Missing offline calibration decision")
         controller.run(folder, calibration=calibration, expected_uuids=uuids)
     status = load(dest)
     src = file_hash(folder / "input.json")
@@ -179,8 +181,9 @@ def _phase(folder, calibration, hardware, uuids):
 
 
 class Pipeline:
-    def __init__(self, work, study):
+    def __init__(self, work, study, reuse=None):
         self.work, self.study = work, study
+        self.reuse = reuse
         self.stage = "preflight"
         self.events = []
         self.technical = dict(output_cap=OUTPUT_CAP, deadlines=list(DEADLINES))
@@ -205,10 +208,19 @@ class Pipeline:
         from . import upstream
 
         work = self.work
-        assets_root = _assets_root(work)
+        prior = None
+        if self.reuse:
+            self.start("audit")
+            with recheck.locked(self.reuse):
+                prior = recheck.audit(self.reuse)
+                _same(work / "readjudication.json", prior.summary)
+                self.technical["readjudication"] = prior.summary
+                prior.install(work / "study", self.study)
+            self.event("verified")
+        assets_root = recheck.assets_for(self.reuse, work) if prior else _assets_root(work)
         folder = work / "study"
         registry = work / "registry.json"
-        probe = work / "smoke" / "smoke.json"
+        probe = (self.reuse or work) / "smoke" / "smoke.json"
         self.start("preflight")
         self.technical["exclusions"] = _history()
         for path in (folder, registry, work / "assets", work / "smoke"):
@@ -234,7 +246,6 @@ class Pipeline:
             self.technical["allocated_gpus"] = len(uuids)
             self.technical["initial_active_gpus"] = scaling.active(work, len(uuids))
             stable = {k: env[k] for k in ("family", "cuda", "versions")}
-            _same(work / "environment.json", stable)
             self.technical["preflight"] = {
                 k: env[k]
                 for k in (
@@ -250,6 +261,9 @@ class Pipeline:
             }
         else:
             stable = load(work / "environment.json")
+        if prior and stable != prior.environment:
+            raise ValueError("Reusing calibration requires the same GPU family, CUDA and packages")
+        _same(work / "environment.json", stable)
         self.technical["environment"] = stable
         hardware = {k: stable[k] for k in ("family", "cuda")}
         self.event("verified")
@@ -275,6 +289,8 @@ class Pipeline:
 
         self.start("smoke")
         reused = probe.exists()
+        if prior and not reused:
+            raise ValueError("Source smoke disappeared")
         if not reused:
             smoke.run_auto(probe.parent, models)
         identity = dict(
@@ -285,9 +301,13 @@ class Pipeline:
             snapshots={k: r["sha256"] for k, r in models.items()},
             widths={k: r["width"] for k, r in models.items()},
         )
-        report = smoke.verified_report(probe.parent, identity)
+        report = smoke.verified_report(
+            probe.parent, dict(identity, study=recheck.SOURCE_STUDY) if prior else identity
+        )
         gate = smoke.decision(report)
         self.technical["smoke"] = dict(**gate, replicas=delivery.smoke_summary(report))
+        if prior and file_hash(probe) != prior.summary["source_smoke_sha256"]:
+            raise ValueError("Source smoke changed after audit")
         self.checked(probe, reused)
         if gate["decision"] != "PASS" or report["decision"] != "PASS":
             raise Review("smoke")
@@ -295,7 +315,7 @@ class Pipeline:
         # Preserve the first grid and engine widths. A newly assigned GPU
         # or a different TP pairing needs independent capacity evidence.
         if needs_gpu and report["uuids"] != uuids:
-            allocation = probe.parent / ("allocation-" + sha(uuids))
+            allocation = work / "smoke" / ("allocation-" + sha(uuids))
             widths = report["effective_widths"]
             if allocation.is_symlink() or (allocation / "smoke.json").is_symlink():
                 raise ValueError("Unsafe allocation probe path")
@@ -327,6 +347,8 @@ class Pipeline:
         self.technical["engine_widths"] = report["effective_widths"]
         self.start("prepare")
         reused = folder.exists()
+        if prior and not reused:
+            raise ValueError("Imported study missing")
         meta = _inputs(
             work, execution, HERE / "exclusions.json", upstream.ncbi_path(assets_root), folder
         )
@@ -365,7 +387,7 @@ class Pipeline:
             self.start(stage)
             dest = folder / (name + ".json")
             reused = dest.exists()
-            result = _phase(folder, stage == "calibrate", hardware, uuids)
+            result = _phase(folder, stage == "calibrate", hardware, uuids, imported=bool(prior))
             metrics = (
                 delivery.calibration_summary
                 if stage == "calibrate"
@@ -444,10 +466,12 @@ def _stop(*_):
     raise KeyboardInterrupt
 
 
-def run(work, *, approved):
+def run(work, *, approved, reuse=None):
     _authorize(work, approved)
     study = workflow.fingerprint()
-    assets = _assets_root(work)
+    assets = recheck.assets_for(reuse, work) if reuse else _assets_root(work)
+    if reuse and os.environ.get("RQ3_ASSET_WORKDIR") and _assets_root(work) != assets:
+        raise ValueError("Conflicting asset source")
     work = work.resolve()
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     if (work / ".rq3.lock").is_symlink():
@@ -457,7 +481,10 @@ def run(work, *, approved):
         identity = work / "run.json"
         if not identity.exists() and any(f.name != ".rq3.lock" for f in work.iterdir()):
             raise ValueError("Use a new directory or the original RQ3 workspace")
-        _same(identity, dict(study=study, workdir=str(work), assets=str(assets.resolve())))
+        binding = dict(study=study, workdir=str(work), assets=str(assets.resolve()))
+        if reuse:
+            binding["calibration_source"] = str(reuse)
+        _same(identity, binding)
         if (work / "complete.json").exists():
             archive = work / "rq3-COMPLETE.zip"
             delivery.verify_package(archive)
@@ -466,6 +493,6 @@ def run(work, *, approved):
             return "COMPLETE"
         handler = signal.signal(signal.SIGTERM, _stop)
         try:
-            return Pipeline(work, study).run()
+            return Pipeline(work, study, reuse).run()
         finally:
             signal.signal(signal.SIGTERM, handler)

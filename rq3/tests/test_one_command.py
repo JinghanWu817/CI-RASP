@@ -78,6 +78,9 @@ def _prepare(folder, auth):
         ),
     )
     sizes = {}
+    for tag in ("support.json", "calibration-audit.json", "test-audit.json"):
+        workflow.save(folder / tag, {})
+        files.append(tag)
     for cal in (True, False):
         split = "calibration" if cal else "test"
         trees = list(panels.generate(4715, cal, set(), small=True))
@@ -132,6 +135,10 @@ def _prepare(folder, auth):
                         )
             for row in rows:
                 row.update(L=3, ids_sha256=engine.sha([4, 1, 0]), split=split)
+                if cal:
+                    if row["panel"] == "ncbi":
+                        row["kind"] = "ncbi"
+                    row["id"], row["seed"] = workflow.identity(row, name)
             assert Counter(r["panel"] for r in rows) == s.counts(cal, trees=1)
             key = f"{split}-{name}.jsonl"
             files.append(key)
@@ -159,7 +166,11 @@ class Codec(TextCodec):
 @pytest.fixture
 def case(tmp_path, monkeypatch, hub):
     work = tmp_path / "run"
-    monkeypatch.setattr(sys, "argv", ["lab-rq3", "run", "--workdir", str(work), "--approve-rq3"])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["lab-rq3", "run", "--workdir", str(work), "--fresh-calibration", "--approve-rq3"],
+    )
     monkeypatch.delenv("RQ2_WORKDIR", raising=False)
     monkeypatch.delenv("RQ3_ASSET_WORKDIR", raising=False)
     state = NS(work=work, calls=Counter(), launched=[], failure=None, urls=hub[1], fail_once=True)
@@ -228,6 +239,15 @@ def case(tmp_path, monkeypatch, hub):
                 header = [] if not s.on else ([4, 2, 5] if s.family == "gemma" else [2, 3])
                 answer = 8 if row["fmt"] == "prior" else 1
                 out = NS(token_ids=header + [answer, 0], finish_reason="stop")
+                if (
+                    self.phase == "calibration"
+                    and state.failure == "prior_marker"
+                    and s.name == "granite8-off"
+                    and row["fmt"] == "prior"
+                    and not state.calls["prior_marker"]
+                ):
+                    state.calls["prior_marker"] += 1
+                    out = NS(token_ids=[3, 0], finish_reason="stop")
                 if self.phase == "calibration" and s.name == "gemma26-on":
                     if state.failure == "calibrate":
                         out = NS(token_ids=[4, 2, 5, 3, 0], finish_reason="stop")
@@ -512,7 +532,9 @@ def test_read_only_reuse_in_fresh_directory(case, monkeypatch):
     case.failure = None
     monkeypatch.setenv("RQ3_ASSET_WORKDIR", str(source))
     monkeypatch.setattr(
-        sys, "argv", ["lab-rq3", "run", "--workdir", str(case.work), "--approve-rq3"]
+        sys,
+        "argv",
+        ["lab-rq3", "run", "--workdir", str(case.work), "--fresh-calibration", "--approve-rq3"],
     )
     status, tech = _invoke(case)
     assert tech["previous_input_digests"] == "verified"

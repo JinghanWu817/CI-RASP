@@ -453,15 +453,50 @@ def _intact(setting, row):
     )
 
 
-def decision(by_setting, cap):
-    """One fixed-cap calibration. Low validity and budget exhaustion are diagnostics."""
+def prior_exception(setting, row):
+    """A complete off-mode NCBI prior can stop with an invalid channel marker.
+
+    Inspect the joined request and receipt. Keep the original invalid result,
+    channel and cost, without recovering a label or consulting the gold answer.
+    """
+    i, o, u = row.get("I"), row.get("O"), row.get("U")
+    return (
+        not setting.on
+        and "prior" in setting.external_views()
+        and row.get("setting") == setting.name
+        and row.get("split") == "calibration"
+        and row.get("panel") == row.get("kind") == "ncbi"
+        and row.get("view") == row.get("variant") == row.get("fmt") == "prior"
+        and row.get("missing") is False
+        and row.get("finish") == "stop"
+        and row.get("truncated") is False
+        and row.get("channel") == "unexpected"
+        and row.get("invalid") is True
+        and row.get("refusal") is False
+        and all(k in row and row[k] is None for k in ("label", "T", "thought_start"))
+        and type(i) is int
+        and type(row.get("L")) is int
+        and i == row["L"] > 0
+        and type(o) is int
+        and 0 < o <= OUTPUT_CAP
+        and type(u) is int
+        and u == i + o
+    )
+
+
+def decision(by_setting, cap, *, allow_prior_exception=True):
+    """One fixed-cap calibration. Disable the prior amendment to replay rq3-32k-flex."""
     if cap != OUTPUT_CAP or not by_setting or not set(by_setting) <= SETTINGS.keys():
         return "REVIEW"
     keys = {SETTINGS[name].key for name in by_setting}
     if len(keys) != 1 or set(by_setting) != {s.name for s in SETTINGS.values() if s.key in keys}:
         return "REVIEW"
     for name, rows in by_setting.items():
-        if not rows or not all(_intact(SETTINGS[name], row) for row in rows):
+        setting = SETTINGS[name]
+        if not rows or not all(
+            _intact(setting, row) or (allow_prior_exception and prior_exception(setting, row))
+            for row in rows
+        ):
             return "REVIEW"
         # A uniformly malformed panel of ordinary stops can signal a broken parser.
         # Do not infer this from sparse stops among cuts, refusals or repetitions.

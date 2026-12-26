@@ -13,6 +13,9 @@ if [[ -z "${PYTHON:-}" ]]; then
     else PYTHON=python3
     fi
 fi
+if [[ "${1:-}" == audit ]]; then
+  export CUDA_VISIBLE_DEVICES=""
+fi
 if [[ "${1:-}" == check ]]; then
   export CUDA_VISIBLE_DEVICES="" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
   exec "$PYTHON" -m pytest -q -p no:cacheprovider rq3/tests
